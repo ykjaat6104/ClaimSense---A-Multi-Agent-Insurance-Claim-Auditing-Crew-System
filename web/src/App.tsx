@@ -1,15 +1,20 @@
-import type { ReactElement } from "react";
+import { lazy, Suspense, type ReactElement } from "react";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import AppShell from "./components/AppShell";
 import { getToken } from "./api";
-import ClaimsMgmt from "./pages/ClaimsMgmt";
-import Dashboard from "./pages/Dashboard";
-import Login from "./pages/Login";
-import Reports from "./pages/Reports";
-import Profile from "./pages/Profile";
-import Results from "./pages/Results";
-import ResultsList from "./pages/ResultsList";
-import Signup from "./pages/Signup";
+
+const ClaimsMgmt = lazy(() => import("./pages/ClaimsMgmt"));
+const Dashboard = lazy(() => import("./pages/Dashboard"));
+const Login = lazy(() => import("./pages/Login"));
+const Reports = lazy(() => import("./pages/Reports"));
+const Profile = lazy(() => import("./pages/Profile"));
+const Results = lazy(() => import("./pages/Results"));
+const ResultsList = lazy(() => import("./pages/ResultsList"));
+const Signup = lazy(() => import("./pages/Signup"));
+
+function RouteFallback() {
+  return <div className="route-loading">Loading…</div>;
+}
 
 function RequireAuth({ children }: { children: ReactElement }) {
   const loc = useLocation();
@@ -21,7 +26,8 @@ function RequireAuth({ children }: { children: ReactElement }) {
 
 export default function App() {
   return (
-    <Routes>
+    <Suspense fallback={<RouteFallback />}>
+      <Routes>
       <Route path="/login" element={<Login />} />
       <Route path="/signup" element={<Signup />} />
       <Route
@@ -39,6 +45,7 @@ export default function App() {
         <Route path="profile" element={<Profile />} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />
-    </Routes>
+      </Routes>
+    </Suspense>
   );
 }

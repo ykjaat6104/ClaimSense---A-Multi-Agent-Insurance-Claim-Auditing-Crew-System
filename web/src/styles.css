@@ -1091,6 +1091,15 @@ table.data tbody td:last-child {
   flex-shrink: 0;
 }
 
+/* —— Route loading —— */
+.route-loading {
+  min-height: 100%;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
 /* ========== RESPONSIVE BREAKPOINTS ========== */
 
 @media (max-width: 1000px) {
