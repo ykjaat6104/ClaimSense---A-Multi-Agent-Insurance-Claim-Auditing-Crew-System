@@ -157,30 +157,56 @@ def _fallback_policy_json(policy_text: str) -> dict[str, Any]:
 def _fallback_mediator_json(prompt: str) -> dict[str, Any]:
     approve = _section_after(prompt, "APPROVE agent:").split("REJECT / RISK agent:", 1)[0].strip()
     reject = _section_after(prompt, "REJECT / RISK agent:").split("Return ONLY valid JSON", 1)[0].strip()
-    positive_terms = ["covered", "valid", "align", "consistent", "support", "reasonable", "approve", "pay", "legitimate"]
-    negative_terms = ["suspicious", "mismatch", "missing", "denied", "fraud", "inconsistent", "exceeds", "concern", "reject", "escalat"]
-    pos = sum(1 for term in positive_terms if term in approve.lower()) + sum(1 for term in positive_terms if term in reject.lower())
-    neg = sum(1 for term in negative_terms if term in approve.lower()) + sum(1 for term in negative_terms if term in reject.lower())
-    if neg >= pos + 2:
+
+    positive_hits = sum(1 for term in (
+        "covered", "valid", "align", "consistent", "support", "reasonable",
+        "approve", "pay", "legitimate", "matched", "within",
+    ) if term in approve.lower())
+    negative_hits = sum(1 for term in (
+        "suspicious", "mismatch", "missing", "denied", "fraud", "inconsistent",
+        "exceeds", "concern", "reject", "escalat", "uncovered", "excluded",
+        "duplicate", "inflated", "handwritten", "cash only",
+    ) if term in reject.lower())
+
+    # Evidence-specific factors, not fixed or claim-independent defaults.
+    coverage_violation = min(1.0, negative_hits / 10.0)
+    invoice_anomaly = min(1.0, (
+        0.55 if "invoice" in reject.lower() and negative_hits else 0.0
+    ) + (0.35 if "mismatch" in reject.lower() or "inflated" in reject.lower() or "duplicate" in reject.lower() else 0.0))
+    timing_suspicion = min(1.0, (
+        0.75 if "timing" in reject.lower() or "incident date" in reject.lower() else
+        0.25 if "date" in reject.lower() else 0.0
+    ))
+    missing_docs = min(1.0, (
+        0.85 if "missing" in reject.lower() or "missing docs" in reject.lower() else
+        0.25 if "documentation" in reject.lower() or "document" in reject.lower() else 0.0
+    ))
+    historical_pattern = min(1.0, 0.65 if "past claim" in reject.lower() or "history" in reject.lower() else 0.0)
+
+    positive_strength = positive_hits / 11.0
+    negative_strength = negative_hits / 14.0
+    evidence_total = positive_strength + negative_strength
+    uncertainty = min(1.0, abs(positive_strength - negative_strength) * 0.35)
+
+    if negative_strength > positive_strength + 0.12:
         decision = "REJECT"
-    elif pos >= neg + 2:
+    elif positive_strength > negative_strength + 0.12:
         decision = "APPROVE"
     else:
         decision = "REVIEW"
-    scale = max(1, pos + neg)
-    coverage_violation = min(1.0, neg / scale)
-    invoice_anomaly = min(1.0, (neg + (1 if "invoice" in reject.lower() else 0)) / (scale + 1))
-    timing_suspicion = min(1.0, (1 if "timing" in reject.lower() or "date" in reject.lower() else 0) + (0.25 if "policy" in reject.lower() else 0))
-    missing_docs = min(1.0, (1 if "missing" in reject.lower() else 0) + (0.25 if "doc" in reject.lower() else 0))
-    historical_pattern = min(1.0, 0.2 if "past" in reject.lower() else 0.0)
-    fraud_probability = int(max(0, min(100, round((coverage_violation * 30 + invoice_anomaly * 25 + timing_suspicion * 20 + missing_docs * 15 + historical_pattern * 10) * 1.2))))
-    rationale = "Fallback mediator used because Gemini was unavailable."
-    if decision == "APPROVE":
-        rationale = "The claim appears reasonably aligned with the provided policy and claim details, so approval or straight-through handling is plausible."
-    elif decision == "REJECT":
-        rationale = "The claim shows stronger risk signals or mismatches, so it should be escalated or denied pending review."
-    else:
-        rationale = "The evidence is mixed, so manual review is the safest fallback decision."
+
+    risk_inputs = (
+        coverage_violation * 30
+        + invoice_anomaly * 25
+        + timing_suspicion * 20
+        + missing_docs * 15
+        + historical_pattern * 10
+    )
+    fraud_probability = int(max(0, min(100, round(risk_inputs + uncertainty * 8))))
+
+    if evidence_total == 0:
+        fraud_probability = 10
+
     return {
         "decision": decision,
         "coverage_violation": round(coverage_violation, 2),
@@ -189,7 +215,12 @@ def _fallback_mediator_json(prompt: str) -> dict[str, Any]:
         "missing_docs": round(missing_docs, 2),
         "historical_pattern": round(historical_pattern, 2),
         "fraud_probability": fraud_probability,
-        "rationale": rationale,
+        "uncertainty": round(uncertainty, 2),
+        "model_mode": "deterministic_fallback",
+        "rationale": (
+            "Deterministic fallback analysis used because the configured LLM was unavailable. "
+            "The result is evidence-derived and should be treated as decision support, not a final claims decision."
+        ),
     }
 
 

@@ -14,6 +14,13 @@ from app.services.hybrid_rag_service import retrieve_policy_context
 from app.agents.graph import run_agent_graph
 
 
+def _clamp_for_mediator(value: object) -> float:
+    try:
+        return max(0.0, min(1.0, float(value)))
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _log(db: Session, claim: Claim, msg: str) -> None:
     crud.append_log(db, claim, msg)
 
@@ -101,7 +108,21 @@ def process_claim(db: Session, claim_id: uuid.UUID) -> Claim:
         claim.approve_argument = agent_out.get("approve_argument")
         claim.reject_argument = agent_out.get("reject_argument")
         med = agent_out.get("mediator_output") or {}
+        med = dict(med)
+        med["rag_method_used"] = hybrid_result.method_used
+        med["rag_chunks_count"] = len(chunks)
+        med["rag_chunks"] = chunks[:12]
+        med["model_mode"] = med.get("model_mode") or "llm"
         claim.mediator_output = med
+
+        # Do not let missing RAG evidence look as good as verified policy match.
+        if hybrid_result.method_used == "failed" or not chunks:
+            med["missing_docs"] = max(_clamp_for_mediator(med.get("missing_docs")), 0.6)
+            med["coverage_violation"] = max(_clamp_for_mediator(med.get("coverage_violation")), 0.5)
+            med["rationale"] = (
+                str(med.get("rationale") or "")
+                + " Policy retrieval was unavailable, so this result is low-confidence."
+            ).strip()
 
         risk = risk_scoring.compute_risk_score(med)
         fraud = risk_scoring.fraud_probability_from_mediator(med, risk)
