@@ -242,12 +242,13 @@ export default function ClaimsMgmt() {
               </div>
               <div style={{ fontWeight: 600, marginBottom: "0.35rem" }}>Drag files to upload</div>
               <p className="page-sub" style={{ margin: "0 0 1rem" }}>
-                Files are smart-matched to <strong>claim</strong>, <strong>invoice</strong>, <strong>policy</strong> slots by filename, then overflow to <strong>extra docs</strong>.
+                PDFs, Word documents, images, and text files are supported. Scanned PDFs and images are read with RapidOCR. Files are smart-matched to <strong>claim</strong>, <strong>invoice</strong>, and <strong>policy</strong> slots by filename.
               </p>
               <input
                 ref={fileRef}
                 type="file"
                 multiple
+                accept=".pdf,.docx,.png,.jpg,.jpeg,.webp,.tif,.tiff,.bmp,.txt,.csv"
                 style={{ display: "none" }}
                 onChange={onFileChange}
               />
@@ -365,7 +366,7 @@ export default function ClaimsMgmt() {
                   </div>
                 ) : null}
                 <div style={{ marginTop: "0.45rem" }}>
-                  <input ref={evRef} type="file" multiple style={{ display: "none" }} onChange={(e) => {
+                  <input ref={evRef} type="file" multiple accept=".pdf,.docx,.png,.jpg,.jpeg,.webp,.tif,.tiff,.bmp,.txt,.csv" style={{ display: "none" }} onChange={(e) => {
                     assignFiles(e.target.files || [], true);
                     e.target.value = "";
                   }} />

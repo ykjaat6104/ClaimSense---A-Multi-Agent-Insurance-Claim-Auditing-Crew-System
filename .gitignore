@@ -96,6 +96,10 @@ tmp/
 temp/
 *.tmp
 
+# Private/large benchmark inputs and generated results
+benchmarks/cases/
+benchmarks/results/
+
 # ============================================================================
 # OS-Specific
 # ============================================================================

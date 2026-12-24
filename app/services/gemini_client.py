@@ -1,23 +1,103 @@
 import hashlib
 import json
+import logging
 import math
 import re
+import time
 from collections import Counter
+from contextvars import ContextVar, Token
 from typing import Any
 
-import google.generativeai as genai
+from google import genai
+from google.genai import types
 
 from app.config import get_settings
 
 
 _VECTOR_SIZE = 128
+logger = logging.getLogger(__name__)
+_request_metrics: ContextVar[dict[str, int] | None] = ContextVar("gemini_request_metrics", default=None)
 
 
-def configure_genai() -> None:
+def start_request_metrics() -> Token:
+    """Start isolated per-claim Gemini/fallback counters (used by benchmark runner)."""
+    return _request_metrics.set({
+        "generation_calls": 0,
+        "generation_successes": 0,
+        "generation_fallbacks": 0,
+        "embedding_calls": 0,
+        "embedding_successes": 0,
+        "embedding_fallbacks": 0,
+    })
+
+
+def stop_request_metrics(token: Token) -> dict[str, int]:
+    metrics = dict(_request_metrics.get() or {})
+    _request_metrics.reset(token)
+    return metrics
+
+
+def _record_request_metric(name: str) -> None:
+    metrics = _request_metrics.get()
+    if metrics is not None:
+        metrics[name] = metrics.get(name, 0) + 1
+
+
+def _retry_provider_call(call, *, retries: int = 2, base_delay: float = 1.25):
+    """Retry transient Gemini 429/503/5xx failures before using local fallback."""
+    last_error: Exception | None = None
+    for attempt in range(retries + 1):
+        try:
+            return call()
+        except Exception as exc:
+            last_error = exc
+            message = str(exc).upper()
+            transient = any(token in message for token in (
+                "503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED",
+                "HIGH DEMAND", "RATE LIMIT", "DEADLINE_EXCEEDED", "500",
+            ))
+            if not transient or attempt >= retries:
+                break
+            delay = base_delay * (2 ** attempt)
+            logger.warning("Transient Gemini failure; retry %s/%s in %.1fs", attempt + 1, retries, delay)
+            time.sleep(delay)
+    assert last_error is not None
+    raise last_error
+
+
+def get_provider_status() -> dict[str, str | bool]:
+    """Return sanitized provider status for diagnostics; never expose the API key."""
+    settings = get_settings()
+    status: dict[str, str | bool] = {
+        "configured": bool(settings.gemini_api_key),
+        "model": settings.gemini_model,
+        "embedding_model": settings.gemini_embedding_model,
+        "status": "not_tested",
+    }
+    if not settings.gemini_api_key:
+        status["status"] = "missing_key"
+        return status
+    try:
+        client = configure_genai()
+        response = _retry_provider_call(
+            lambda: client.models.generate_content(
+                model=settings.gemini_model,
+                contents="Reply with exactly: OK",
+                config=types.GenerateContentConfig(temperature=0.0),
+            )
+        )
+        status["status"] = "ok" if (response.text or "").strip() else "empty_response"
+    except Exception as exc:
+        status["status"] = "error"
+        status["error_type"] = type(exc).__name__
+    return status
+
+
+def configure_genai() -> genai.Client:
     settings = get_settings()
     if not settings.gemini_api_key:
-        return
-    genai.configure(api_key=settings.gemini_api_key)
+        raise RuntimeError("Gemini disabled: GEMINI_API_KEY is not configured")
+    return genai.Client(api_key=settings.gemini_api_key)
 
 
 def _section_after(prompt: str, marker: str) -> str:
@@ -274,69 +354,72 @@ def _fallback_embed(text: str) -> list[float]:
 
 
 def generate_json(prompt: str, *, temperature: float = 0.2) -> dict[str, Any]:
+    _record_request_metric("generation_calls")
     try:
-        configure_genai()
+        client = configure_genai()
         settings = get_settings()
-        if not settings.gemini_api_key:
-            raise RuntimeError("Gemini disabled")
-        model = genai.GenerativeModel(
-            settings.gemini_model,
-            generation_config=genai.GenerationConfig(
+        resp = _retry_provider_call(lambda: client.models.generate_content(
+            model=settings.gemini_model,
+            contents=prompt,
+            config=types.GenerateContentConfig(
                 temperature=temperature,
                 response_mime_type="application/json",
             ),
-        )
-        resp = model.generate_content(prompt)
+        ))
         text = (resp.text or "").strip()
         try:
-            return json.loads(text)
+            parsed = json.loads(text)
+            _record_request_metric("generation_successes")
+            return parsed
         except json.JSONDecodeError:
             m = re.search(r"\{[\s\S]*\}", text)
             if m:
-                return json.loads(m.group(0))
+                parsed = json.loads(m.group(0))
+                _record_request_metric("generation_successes")
+                return parsed
             raise
-    except Exception:
+    except Exception as exc:
+        logger.error("Gemini JSON generation failed: %s", exc)
+        _record_request_metric("generation_fallbacks")
         return _fallback_generate_json(prompt)
 
 
 def generate_text(prompt: str, *, temperature: float = 0.3) -> str:
+    _record_request_metric("generation_calls")
     try:
-        configure_genai()
+        client = configure_genai()
         settings = get_settings()
-        if not settings.gemini_api_key:
-            raise RuntimeError("Gemini disabled")
-        model = genai.GenerativeModel(
-            settings.gemini_model,
-            generation_config=genai.GenerationConfig(temperature=temperature),
-        )
-        resp = model.generate_content(prompt)
-        return (resp.text or "").strip()
-    except Exception:
+        resp = _retry_provider_call(lambda: client.models.generate_content(
+            model=settings.gemini_model,
+            contents=prompt,
+            config=types.GenerateContentConfig(temperature=temperature),
+        ))
+        generated = (resp.text or "").strip()
+        _record_request_metric("generation_successes")
+        return generated
+    except Exception as exc:
+        logger.error("Gemini text generation failed: %s", exc)
+        _record_request_metric("generation_fallbacks")
         return _fallback_generate_text(prompt)
 
 
 def _embed_one(text: str, task_type: str) -> list[float]:
+    _record_request_metric("embedding_calls")
     try:
-        configure_genai()
+        client = configure_genai()
         settings = get_settings()
-        if not settings.gemini_api_key:
-            raise RuntimeError("Gemini disabled")
-        try:
-            r = genai.embed_content(
-                model=settings.gemini_embedding_model,
-                content=text[:8000],
-                task_type=task_type,
-            )
-        except Exception:  # noqa: BLE001 — some API versions omit task_type support
-            r = genai.embed_content(
-                model=settings.gemini_embedding_model,
-                content=text[:8000],
-            )
-        emb = r.get("embedding")
+        r = _retry_provider_call(lambda: client.models.embed_content(
+            model=settings.gemini_embedding_model,
+            contents=text[:8000],
+        ))
+        emb = r.embeddings[0].values if r.embeddings else None
         if emb is None:
             raise RuntimeError("Embedding response missing 'embedding'")
+        _record_request_metric("embedding_successes")
         return [float(x) for x in emb]
-    except Exception:
+    except Exception as exc:
+        logger.error("Gemini embedding failed: %s", exc)
+        _record_request_metric("embedding_fallbacks")
         return _fallback_embed(text)
 
 

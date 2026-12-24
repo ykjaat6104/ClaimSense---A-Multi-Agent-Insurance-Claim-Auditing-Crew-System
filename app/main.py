@@ -26,16 +26,16 @@ limiter = Limiter(key_func=get_remote_address)
 async def lifespan(app: FastAPI):
     """Application startup and shutdown lifecycle."""
     settings = get_settings()
-    
+
     # Create required directories
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
     settings.reports_dir.mkdir(parents=True, exist_ok=True)
     (settings.upload_dir / "avatars").mkdir(parents=True, exist_ok=True)
-    
+
     logger.info(f"Starting ClaimSense (environment: {settings.environment})")
     logger.info(f"Upload directory: {settings.upload_dir}")
     logger.info(f"Reports directory: {settings.reports_dir}")
-    
+
     # Create database tables (in production, use migrations instead)
     try:
         engine = get_engine()
@@ -55,13 +55,23 @@ async def lifespan(app: FastAPI):
             if "email" not in existing_cols:
                 conn.execute(text("ALTER TABLE users ADD COLUMN email VARCHAR(256)"))
                 logger.info("Added missing column: users.email")
+
+        claim_cols = {c["name"] for c in inspector.get_columns("claims")}
+        with engine.connect() as conn:
+            if "owner_username" not in claim_cols:
+                conn.execute(text("ALTER TABLE claims ADD COLUMN owner_username VARCHAR(64)"))
+                logger.warning("Added claims.owner_username; existing claims remain unowned and hidden from all users")
+            try:
+                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_claims_owner_username ON claims (owner_username)"))
+            except Exception as index_error:
+                logger.warning("Could not create claims.owner_username index: %s", index_error)
             conn.commit()
     except Exception as e:
         logger.error(f"Failed to initialize database: {e}")
         raise
-    
+
     yield
-    
+
     logger.info("Shutting down ClaimSense")
 
 
@@ -110,6 +120,13 @@ if _avatars_dir.exists():
     app.mount("/avatars", StaticFiles(directory=str(_avatars_dir)), name="avatars")
 
 
+@app.get("/api/health/gemini")
+def gemini_health() -> dict[str, str | bool]:
+    """Sanitized Gemini provider diagnostic. Never returns the API key."""
+    from app.services.gemini_client import get_provider_status
+    return get_provider_status()
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     """Health check endpoint with database connectivity validation."""
@@ -122,7 +139,7 @@ def health() -> dict[str, str]:
     except Exception as e:
         logger.error(f"Database health check failed: {e}")
         db_status = f"error: {str(e)}"
-    
+
     return {
         "status": "ok" if db_status == "ok" else "degraded",
         "product": "ClaimSense",
@@ -144,11 +161,11 @@ async def spa_fallback(full_path: str) -> FileResponse:
     if full_path.startswith("api/") or "." in full_path.split("/")[-1]:
         from fastapi.exceptions import HTTPException
         raise HTTPException(status_code=404, detail="Not found")
-    
+
     index_path = _dist / "index.html"
     if index_path.exists():
         return FileResponse(index_path)
-    
+
     from fastapi.exceptions import HTTPException
     raise HTTPException(status_code=404, detail="SPA index not found")
 

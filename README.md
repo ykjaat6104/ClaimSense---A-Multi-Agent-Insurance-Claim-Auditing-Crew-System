@@ -178,7 +178,7 @@ For the full technical deep dive on agents, fraud detection, and architecture, s
 | Component | Technology | Purpose |
 |---|---|---|
 | PDF Parsing | PyMuPDF | PDF text extraction and page handling |
-| OCR | pytesseract + Tesseract OCR | OCR for scanned documents and images |
+| OCR | RapidOCR + ONNX Runtime | CPU OCR for scanned PDF pages and images; DOCX is read directly |
 | Image Handling | Pillow | Image loading and preprocessing |
 | PDF Generation | ReportLab | Final claim PDF report rendering |
 | DOCX Generation | python-docx | Final claim DOCX report rendering |
@@ -299,7 +299,8 @@ ClaimSense/
 - Python 3.12 or newer
 - Node.js 20 or newer
 - PostgreSQL 16 or a compatible PostgreSQL database
-- Tesseract OCR installed on the host if you want the local OCR path available
+- RapidOCR/ONNX models are installed through `app/requirements.txt`; no separate Tesseract system binary is required
++- Render free web services have only 512 MB RAM: use the 30-page PDF limit, lazy RapidOCR initialization, and 2500px image resize; benchmark/package memory before larger OCR workloads
 - A Gemini API key if you want the LLM-backed extraction and agent reasoning path enabled
 
 ### 1) Clone the repository

@@ -31,6 +31,25 @@ async def _read_limited(upload: UploadFile) -> bytes:
     return data
 
 
+def _validate_file_signature(filename: str | None, data: bytes) -> None:
+    """Reject common extension/file mismatches without relying only on names."""
+    suffix = Path(filename or "").suffix.lower()
+    if suffix == ".pdf" and data[:5] != b"%PDF-":
+        raise HTTPException(status_code=400, detail="PDF file signature is invalid")
+    if suffix in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}:
+        valid = (
+            data.startswith(b"\x89PNG\r\n\x1a\n")
+            or data.startswith(b"\xff\xd8\xff")
+            or data.startswith(b"II*")
+            or data.startswith(b"BM")
+            or data.startswith(b"RIFF") and b"WEBP" in data[:16]
+        )
+        if not valid:
+            raise HTTPException(status_code=400, detail=f"Image file signature is invalid: {filename}")
+    if suffix == ".docx" and not (data.startswith(b"PK\x03\x04") or data.startswith(b"PK\x05\x06")):
+        raise HTTPException(status_code=400, detail="DOCX file signature is invalid")
+
+
 def _derive_ui_step(logs: list[str], status: str) -> str:
     if status == "completed":
         return "done"
@@ -54,8 +73,8 @@ def _derive_ui_step(logs: list[str], status: str) -> str:
     return "working"
 
 
-def _enqueue_analysis(db: Session, claim_id: uuid.UUID) -> ProcessResponse:
-    claim = crud.get_claim(db, claim_id)
+def _enqueue_analysis(db: Session, claim_id: uuid.UUID, owner_username: str) -> ProcessResponse:
+    claim = crud.get_owned_claim(db, claim_id, owner_username)
     if not claim:
         raise HTTPException(status_code=404, detail="Claim not found")
     if claim.status == "processing":
@@ -92,12 +111,12 @@ async def upload_claim(
     other_4: UploadFile | None = File(None),
     other_5: UploadFile | None = File(None),
     db: Session = Depends(get_db),
-    _username: str = Depends(get_current_username),
+    username: str = Depends(get_current_username),
 ) -> ClaimUploadResponse:
     settings = get_settings()
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
 
-    allowed = {".pdf", ".png", ".jpg", ".jpeg", ".txt", ".csv", ".webp", ".tif", ".tiff"}
+    allowed = {".pdf", ".png", ".jpg", ".jpeg", ".txt", ".csv", ".webp", ".tif", ".tiff", ".bmp", ".docx"}
     for f, label in ((claim, "claim"), (invoice, "invoice"), (policy, "policy")):
         suf = Path(f.filename or "").suffix.lower()
         if suf and suf not in allowed:
@@ -112,6 +131,9 @@ async def upload_claim(
         c_bytes = await _read_limited(claim)
         i_bytes = await _read_limited(invoice)
         p_bytes = await _read_limited(policy)
+        _validate_file_signature(claim.filename, c_bytes)
+        _validate_file_signature(invoice.filename, i_bytes)
+        _validate_file_signature(policy.filename, p_bytes)
         cp = crud.save_upload(base / f"claim_{_sanitize_filename(claim.filename or 'claim')}", c_bytes)
         ip = crud.save_upload(base / f"invoice_{_sanitize_filename(invoice.filename or 'invoice')}", i_bytes)
         pp = crud.save_upload(base / f"policy_{_sanitize_filename(policy.filename or 'policy')}", p_bytes)
@@ -133,6 +155,7 @@ async def upload_claim(
                         status_code=400, detail=f"evidence_{idx}: unsupported type {suf}"
                     )
                 raw_ev = await _read_limited(ev)
+                _validate_file_signature(ev.filename, raw_ev)
                 ev_paths.append(
                     crud.save_upload(
                         base / f"evidence_{idx}_{_sanitize_filename(ev.filename)}", raw_ev
@@ -148,6 +171,7 @@ async def upload_claim(
                         status_code=400, detail=f"other_{idx}: unsupported type {suf}"
                     )
                 raw_ot = await _read_limited(ot)
+                _validate_file_signature(ot.filename, raw_ot)
                 other_paths.append(
                     crud.save_upload(
                         base / f"other_{idx}_{_sanitize_filename(ot.filename)}", raw_ot
@@ -161,6 +185,7 @@ async def upload_claim(
     c = crud.create_claim(
         db,
         claim_id=cid,
+        owner_username=username,
         claim_path=cp,
         invoice_path=ip,
         policy_path=pp,
@@ -176,9 +201,9 @@ def process_claim_async(
     claim_id: uuid.UUID,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
-    _username: str = Depends(get_current_username),
+    username: str = Depends(get_current_username),
 ) -> ProcessResponse:
-    r = _enqueue_analysis(db, claim_id)
+    r = _enqueue_analysis(db, claim_id, username)
     if r.status == "processing" and r.message == "Analysis started.":
         background_tasks.add_task(run_claim_pipeline_job, str(claim_id))
     return r
@@ -189,18 +214,18 @@ def process_claim_legacy(
     claim_id: uuid.UUID,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
-    _username: str = Depends(get_current_username),
+    username: str = Depends(get_current_username),
 ) -> ProcessResponse:
-    return process_claim_async(claim_id, background_tasks, db, _username)
+    return process_claim_async(claim_id, background_tasks, db, username)
 
 
 @router.get("/claims/{claim_id}/status")
 def claim_status(
     claim_id: uuid.UUID,
     db: Session = Depends(get_db),
-    _username: str = Depends(get_current_username),
+    username: str = Depends(get_current_username),
 ) -> dict:
-    c = crud.get_claim(db, claim_id)
+    c = crud.get_owned_claim(db, claim_id, username)
     if not c:
         raise HTTPException(status_code=404, detail="Claim not found")
     logs = list(c.processing_logs or [])
@@ -217,9 +242,9 @@ def claim_status(
 def list_claims(
     search: str | None = None,
     db: Session = Depends(get_db),
-    _username: str = Depends(get_current_username),
+    username: str = Depends(get_current_username),
 ) -> list[dict]:
-    rows = crud.list_claims(db, limit=100, search=search)
+    rows = crud.list_claims(db, owner_username=username, limit=100, search=search)
     return [claim_summary_dict(c) for c in rows]
 
 
@@ -227,7 +252,7 @@ def list_claims(
 def compare_claims(
     ids: str,
     db: Session = Depends(get_db),
-    _username: str = Depends(get_current_username),
+    username: str = Depends(get_current_username),
 ) -> list[dict]:
     parts = [p.strip() for p in ids.split(",") if p.strip()][:6]
     out: list[dict] = []
@@ -236,7 +261,7 @@ def compare_claims(
             uid = uuid.UUID(s)
         except ValueError:
             continue
-        c = crud.get_claim(db, uid)
+        c = crud.get_owned_claim(db, uid, username)
         if c:
             out.append(claim_summary_dict(c))
     return out
@@ -246,9 +271,9 @@ def compare_claims(
 def get_claim_detail(
     claim_id: uuid.UUID,
     db: Session = Depends(get_db),
-    _username: str = Depends(get_current_username),
+    username: str = Depends(get_current_username),
 ) -> JSONResponse:
-    c = crud.get_claim(db, claim_id)
+    c = crud.get_owned_claim(db, claim_id, username)
     if not c:
         raise HTTPException(status_code=404, detail="Claim not found")
     return JSONResponse(claim_to_public_dict(c))
@@ -258,18 +283,18 @@ def get_claim_detail(
 def legacy_get_report(
     claim_id: uuid.UUID,
     db: Session = Depends(get_db),
-    _username: str = Depends(get_current_username),
+    username: str = Depends(get_current_username),
 ) -> JSONResponse:
-    return get_claim_detail(claim_id, db, _username)
+    return get_claim_detail(claim_id, db, username)
 
 
 @router.get("/claims/{claim_id}/docx")
 def get_claim_docx(
     claim_id: uuid.UUID,
     db: Session = Depends(get_db),
-    _username: str = Depends(get_current_username),
+    username: str = Depends(get_current_username),
 ) -> FileResponse:
-    c = crud.get_claim(db, claim_id)
+    c = crud.get_owned_claim(db, claim_id, username)
     if not c:
         raise HTTPException(status_code=404, detail="Claim not found")
     if c.status != "completed":
@@ -286,9 +311,9 @@ def get_claim_docx(
 def get_claim_pdf(
     claim_id: uuid.UUID,
     db: Session = Depends(get_db),
-    _username: str = Depends(get_current_username),
+    username: str = Depends(get_current_username),
 ) -> FileResponse:
-    c = crud.get_claim(db, claim_id)
+    c = crud.get_owned_claim(db, claim_id, username)
     if not c:
         raise HTTPException(status_code=404, detail="Claim not found")
     if not c.report_pdf_path or not Path(c.report_pdf_path).is_file():
@@ -304,9 +329,9 @@ def get_claim_pdf(
 def legacy_get_pdf(
     claim_id: uuid.UUID,
     db: Session = Depends(get_db),
-    _username: str = Depends(get_current_username),
+    username: str = Depends(get_current_username),
 ) -> FileResponse:
-    return get_claim_pdf(claim_id, db, _username)
+    return get_claim_pdf(claim_id, db, username)
 
 
 @router.post("/claims/{claim_id}/adjuster-action")
@@ -314,9 +339,9 @@ def adjuster_action(
     claim_id: uuid.UUID,
     body: AdjusterActionRequest,
     db: Session = Depends(get_db),
-    _username: str = Depends(get_current_username),
+    username: str = Depends(get_current_username),
 ) -> dict:
-    c = crud.get_claim(db, claim_id)
+    c = crud.get_owned_claim(db, claim_id, username)
     if not c:
         raise HTTPException(status_code=404, detail="Claim not found")
     mapping = {

@@ -16,6 +16,7 @@ def create_claim(
     db: Session,
     *,
     claim_id: uuid.UUID | None = None,
+    owner_username: str | None = None,
     claim_path: str | None,
     invoice_path: str | None,
     policy_path: str | None,
@@ -25,6 +26,7 @@ def create_claim(
 ) -> Claim:
     c = Claim(
         id=claim_id or uuid.uuid4(),
+        owner_username=owner_username,
         status="uploaded",
         claim_file_path=claim_path,
         invoice_file_path=invoice_path,
@@ -70,8 +72,10 @@ def summarize_past_claims_csv(path: Path, max_rows: int = 5000) -> dict:
         return {"row_count": 0, "filename": path.name, "columns": [], "error": "unreadable"}
 
 
-def list_claims(db: Session, *, limit: int = 100, search: str | None = None) -> list[Claim]:
+def list_claims(db: Session, *, owner_username: str | None = None, limit: int = 100, search: str | None = None) -> list[Claim]:
     q = db.query(Claim).order_by(desc(Claim.created_at))
+    if owner_username:
+        q = q.filter(Claim.owner_username == owner_username)
     if search:
         s = search.strip()
         if s:
@@ -81,6 +85,10 @@ def list_claims(db: Session, *, limit: int = 100, search: str | None = None) -> 
             except ValueError:
                 q = q.filter(False)  # type: ignore[arg-type]
     return q.limit(limit).all()
+
+
+def get_owned_claim(db: Session, claim_id: uuid.UUID, owner_username: str) -> Claim | None:
+    return db.query(Claim).filter(Claim.id == claim_id, Claim.owner_username == owner_username).first()
 
 
 def create_user(db: Session, *, username: str, hashed_password: str, email: str, display_name: str | None = None, is_demo: bool = False) -> User:
