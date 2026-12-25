@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+import re
 import uuid
 from pathlib import Path
 
@@ -9,9 +11,16 @@ from app.config import get_settings
 from app.db import crud
 from app.db.models import Claim
 from app.services import extraction, report_pdf, risk_scoring
-from app.services.document_parser import extract_text_auto
+from app.services.document_parser import (
+    DocumentExtraction,
+    extract_document,
+    quality_flags_for_documents,
+)
+
 from app.services.hybrid_rag_service import retrieve_policy_context
 from app.agents.graph import run_agent_graph
+
+logger = logging.getLogger(__name__)
 
 
 def _clamp_for_mediator(value: object) -> float:
@@ -23,6 +32,58 @@ def _clamp_for_mediator(value: object) -> float:
 
 def _log(db: Session, claim: Claim, msg: str) -> None:
     crud.append_log(db, claim, msg)
+
+
+def _extraction_quality_flags(documents: dict[str, DocumentExtraction]) -> list[str]:
+    return quality_flags_for_documents(documents)
+
+
+def _quality_review_rules(quality_flags: list[str]) -> list[str]:
+    """Map extraction quality flags to explicit, machine-readable review rules."""
+    joined = " ".join(quality_flags).upper()
+    rules = {"EXTRACTION_QUALITY_REVIEW"}
+    if "LOW_CONFIDENCE_PAGE" in joined or "LOW_TEXT_VOLUME" in joined:
+        rules.add("LOW_OCR_CONFIDENCE")
+    if "DOCUMENT_TEXT_EMPTY" in joined or "EMBEDDED_TEXT_SPARSE" in joined:
+        rules.add("DOCUMENT_TEXT_UNREADABLE")
+    if "NOT_CONFIRMED_IN_SOURCE" in joined or "REQUIRED_FIELD_NOT_EXTRACTED" in joined:
+        rules.add("REQUIRED_FACT_NOT_IN_SOURCE")
+    return sorted(rules)
+
+
+def _apply_extraction_quality_gate(mediator: dict, quality_flags: list[str]) -> bool:
+    """Force manual review when OCR/text quality or required fields are unreliable."""
+    if not quality_flags:
+        return False
+    mediator["quality_flags"] = sorted(set(quality_flags))
+    mediator["decision_before_quality_gate"] = str(mediator.get("decision") or "REVIEW").upper()
+    mediator["decision"] = "REVIEW"
+    mediator["quality_gate"] = "manual_review_required"
+    mediator["triggered_rules"] = sorted(
+        set(mediator.get("triggered_rules") or []) | set(_quality_review_rules(quality_flags))
+    )
+    mediator["uncertainty"] = max(_clamp_for_mediator(mediator.get("uncertainty")), 0.65)
+    mediator["rationale"] = (
+        str(mediator.get("rationale") or "")
+        + " Document extraction was incomplete or low-confidence; manual review is required."
+    ).strip()
+    return True
+
+
+def _source_contains_labeled_amount(text: str, labels: tuple[str, ...]) -> bool:
+    """Require a source-labeled amount so line-item numbers cannot masquerade as totals."""
+    lines = [line.strip() for line in text.splitlines()]
+    label_pattern = re.compile(r"(?:" + "|".join(re.escape(label) for label in labels) + r")", re.I)
+    amount_pattern = re.compile(r"(?:\$|USD\s*|INR\s*)\s*\d[\d,]*(?:\.\d{1,2})?", re.I)
+    for index, line in enumerate(lines):
+        if not label_pattern.search(line):
+            continue
+        candidates = [line]
+        if index + 1 < len(lines):
+            candidates.append(lines[index + 1])
+        if any(amount_pattern.search(candidate) for candidate in candidates):
+            return True
+    return False
 
 
 def process_claim(db: Session, claim_id: uuid.UUID) -> Claim:
@@ -46,16 +107,26 @@ def process_claim(db: Session, claim_id: uuid.UUID) -> Claim:
             if p is None or not p.exists():
                 raise FileNotFoundError(f"Missing or invalid file for {label}")
 
-        claim_text_raw = extract_text_auto(claim_p)  # type: ignore[arg-type]
-        invoice_text = extract_text_auto(invoice_p)  # type: ignore[arg-type]
-        policy_text = extract_text_auto(policy_p)  # type: ignore[arg-type]
+        extracted_docs = {
+            "claim": extract_document(claim_p),  # type: ignore[arg-type]
+            "invoice": extract_document(invoice_p),  # type: ignore[arg-type]
+            "policy": extract_document(policy_p),  # type: ignore[arg-type]
+        }
+        claim_text_raw = extracted_docs["claim"].text
+        invoice_text = extracted_docs["invoice"].text
+        policy_text = extracted_docs["policy"].text
         evidence_chunks: list[str] = []
+        evidence_metadata: list[dict] = []
+        evidence_extractions: dict[str, DocumentExtraction] = {}
         for ep in claim.evidence_file_paths or []:
             pth = Path(ep)
             if pth.exists():
+                extracted_evidence = extract_document(pth)
+                evidence_extractions[pth.name] = extracted_evidence
                 evidence_chunks.append(
-                    f"--- Evidence: {pth.name} ---\n{extract_text_auto(pth)}"
+                    f"--- Evidence: {pth.name} ---\n{extracted_evidence.text}"
                 )
+                evidence_metadata.append({"filename": pth.name, **extracted_evidence.to_metadata()})
         evidence_blob = "\n\n".join(evidence_chunks) if evidence_chunks else ""
         claim_text = claim_text_raw + (f"\n\n{evidence_blob}" if evidence_blob else "")
         claim.raw_texts = {
@@ -63,7 +134,32 @@ def process_claim(db: Session, claim_id: uuid.UUID) -> Claim:
             "invoice": invoice_text,
             "policy": policy_text,
             "evidence": evidence_blob or None,
+            "extraction_metadata": {
+                label: result.to_metadata() for label, result in extracted_docs.items()
+            } | {"evidence": evidence_metadata},
         }
+        all_extracted_docs = {
+            **extracted_docs,
+            **{f"evidence:{name}": result for name, result in evidence_extractions.items()},
+        }
+        extraction_flags = _extraction_quality_flags(all_extracted_docs)
+        if not _source_contains_labeled_amount(claim_text_raw, ("claimed amount", "amount requested", "amount claimed")):
+            extraction_flags.append("claim:CLAIM_AMOUNT_NOT_CONFIRMED_IN_SOURCE")
+        if not _source_contains_labeled_amount(invoice_text, ("stated total", "invoice total", "total amount", "grand total", "amount due", "total due")):
+            extraction_flags.append("invoice:INVOICE_TOTAL_NOT_CONFIRMED_IN_SOURCE")
+        for label, result in all_extracted_docs.items():
+            if not result.text.strip() and f"{label}:DOCUMENT_TEXT_EMPTY" not in extraction_flags:
+                extraction_flags.append(f"{label}:DOCUMENT_TEXT_EMPTY")
+        if extraction_flags:
+            logger.warning("Claim %s document extraction quality flags: %s", claim.id, extraction_flags)
+        for label, result in all_extracted_docs.items():
+            for page in result.pages:
+                if page.source == "rapidocr":
+                    logger.info(
+                        "OCR page audit claim=%s document=%s page=%s confidence=%s elapsed=%.4fs low_confidence=%s",
+                        claim.id, label, page.page_number, page.ocr_confidence,
+                        page.elapsed_seconds, page.low_confidence,
+                    )
         if claim.past_claims_csv_path and Path(claim.past_claims_csv_path).exists():
             claim.past_claims_meta = crud.summarize_past_claims_csv(Path(claim.past_claims_csv_path))
             db.add(claim)
@@ -78,6 +174,17 @@ def process_claim(db: Session, claim_id: uuid.UUID) -> Claim:
         claim.structured_claim = extraction.extract_claim_json(claim_text)
         claim.structured_invoice = extraction.extract_invoice_json(invoice_text)
         claim.structured_policy = extraction.extract_policy_json(policy_text)
+        required_fields = {
+            "claim": (claim.structured_claim or {}, ("claim_id", "incident_date", "claimed_amount")),
+            "invoice": (claim.structured_invoice or {}, ("total_amount",)),
+            "policy": (claim.structured_policy or {}, ("effective_date", "expiry_date", "deductible_amount", "max_payout")),
+        }
+        for document_label, (fields, names) in required_fields.items():
+            for field_name in names:
+                value = fields.get(field_name)
+                if value is None or (isinstance(value, str) and not value.strip()):
+                    extraction_flags.append(f"{document_label}:REQUIRED_FIELD_NOT_EXTRACTED:{field_name}")
+        extraction_flags = sorted(set(extraction_flags))
         db.add(claim)
         db.commit()
 
@@ -113,7 +220,6 @@ def process_claim(db: Session, claim_id: uuid.UUID) -> Claim:
         med["rag_chunks_count"] = len(chunks)
         med["rag_chunks"] = chunks[:12]
         med["model_mode"] = med.get("model_mode") or "llm"
-        claim.mediator_output = med
 
         # Do not let missing RAG evidence look as good as verified policy match.
         if hybrid_result.method_used == "failed" or not chunks:
@@ -123,6 +229,15 @@ def process_claim(db: Session, claim_id: uuid.UUID) -> Claim:
                 str(med.get("rationale") or "")
                 + " Policy retrieval was unavailable, so this result is low-confidence."
             ).strip()
+
+        if extraction_flags:
+            _apply_extraction_quality_gate(med, extraction_flags)
+            _log(db, claim, "Document extraction quality is low; final decision routed to REVIEW.")
+
+        med["document_extraction"] = {
+            label: result.to_metadata() for label, result in extracted_docs.items()
+        }
+        claim.mediator_output = med
 
         risk = risk_scoring.compute_risk_score(med)
         fraud = risk_scoring.fraud_probability_from_mediator(med, risk)

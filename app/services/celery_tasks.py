@@ -55,7 +55,7 @@ def process_claim_audit_task(
         Dictionary with task status and results
     """
     
-    db = session.SessionLocal()
+    db = session.new_db_session()
     
     try:
         logger.info(f"[Celery Task] Starting claim audit for {claim_id} (attempt {self.request.retries})")
@@ -157,7 +157,7 @@ def generate_claim_report_task(claim_id: str) -> dict[str, Any]:
     
     This is a separate task to allow report generation to happen independently.
     """
-    db = session.SessionLocal()
+    db = session.new_db_session()
     
     try:
         logger.info(f"[Report Task] Generating report for claim {claim_id}")

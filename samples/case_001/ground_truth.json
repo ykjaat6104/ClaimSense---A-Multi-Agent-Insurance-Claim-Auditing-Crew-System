@@ -1,0 +1,32 @@
+{
+  "case_id": "SAMPLE-001",
+  "category": "clean_valid",
+  "documents": {
+    "claim": "claim.pdf",
+    "invoice": "invoice.pdf",
+    "policy": "policy.pdf"
+  },
+  "expected": {
+    "decision": "APPROVE",
+    "coverage_match": true,
+    "extracted_fields": {
+      "claim.claim_id": "CLM-2026-670823",
+      "claim.policy_number": "PL-8736894",
+      "invoice.vendor_name": "Cedar Works Services",
+      "invoice.invoice_date": "2026-07-24",
+      "claim.incident_date": "2026-05-13",
+      "claim.claimed_amount": 25600,
+      "invoice.total_amount": 25600,
+      "policy.policy_number": "PL-8736894",
+      "policy.effective_date": "2025-07-18",
+      "policy.expiry_date": "2026-07-21",
+      "policy.deductible_amount": 1000,
+      "policy.max_payout": 145000
+    },
+    "triggered_rules": [],
+    "payout_amount": 24600,
+    "invoice_line_items_sum": 25600,
+    "invoice_stated_total": 25600,
+    "missing_fields": []
+  }
+}

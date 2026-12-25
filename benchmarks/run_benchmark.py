@@ -16,7 +16,8 @@ if str(ROOT_DIR) not in sys.path:
 
 from app.agents.graph import run_agent_graph
 from app.services import extraction, gemini_client, risk_scoring
-from app.services.document_parser import extract_text_auto
+from app.services.claim_pipeline import _apply_extraction_quality_gate, _source_contains_labeled_amount
+from app.services.document_parser import extract_document, quality_flags_for_documents
 from app.services.hybrid_rag_service import retrieve_policy_context
 
 ROOT = Path(__file__).resolve().parent
@@ -97,6 +98,17 @@ def score_document_text_facts(expected_fields: dict[str, Any], texts: dict[str, 
     }
 
 
+def average_ocr_confidence(documents: dict[str, Any]) -> float | None:
+    """Mean OCR confidence across OCR pages only; digital pages are excluded."""
+    scores = [
+        page.ocr_confidence
+        for result in documents.values()
+        for page in result.pages
+        if page.ocr_confidence is not None
+    ]
+    return round(sum(scores) / len(scores), 4) if scores else None
+
+
 def _classify_model_mode(metrics: dict[str, int]) -> str:
     successes = metrics.get("generation_successes", 0)
     fallbacks = metrics.get("generation_fallbacks", 0)
@@ -118,10 +130,20 @@ def process_case(case_path: Path) -> dict[str, Any]:
 
     try:
         t0 = time.perf_counter()
-        claim_text = extract_text_auto(case_dir / docs["claim"])
-        invoice_text = extract_text_auto(case_dir / docs["invoice"])
-        policy_text = extract_text_auto(case_dir / docs["policy"])
+        doc_extractions = {
+            role: extract_document(case_dir / docs[role])
+            for role in ("claim", "invoice", "policy")
+        }
         timings["parse_seconds"] = time.perf_counter() - t0
+        claim_text = doc_extractions["claim"].text
+        invoice_text = doc_extractions["invoice"].text
+        policy_text = doc_extractions["policy"].text
+        extraction_flags = quality_flags_for_documents(doc_extractions)
+        if not _source_contains_labeled_amount(claim_text, ("claimed amount", "amount requested", "amount claimed")):
+            extraction_flags.append("claim:CLAIM_AMOUNT_NOT_CONFIRMED_IN_SOURCE")
+        if not _source_contains_labeled_amount(invoice_text, ("stated total", "invoice total", "total amount", "grand total", "amount due", "total due")):
+            extraction_flags.append("invoice:INVOICE_TOTAL_NOT_CONFIRMED_IN_SOURCE")
+        extraction_flags = sorted(set(extraction_flags))
         parsed_fact_scores = score_document_text_facts(
             meta["expected"].get("extracted_fields", {}),
             {"claim": claim_text, "invoice": invoice_text, "policy": policy_text},
@@ -156,6 +178,7 @@ def process_case(case_path: Path) -> dict[str, Any]:
         call_metrics = gemini_client.stop_request_metrics(metrics_token)
 
     mediator = dict(agent.get("mediator_output") or {})
+    quality_gate_triggered = _apply_extraction_quality_gate(mediator, extraction_flags)
     risk = risk_scoring.compute_risk_score(mediator)
     fraud = risk_scoring.fraud_probability_from_mediator(mediator, risk)
     decision = str(mediator.get("decision") or "REVIEW").upper()
@@ -186,6 +209,21 @@ def process_case(case_path: Path) -> dict[str, Any]:
         "extracted_policy": structured_policy,
         "rag_method": rag.method_used,
         "rag_chunks": len(rag.chunks),
+        "extraction_metadata": {
+            role: result.to_metadata() for role, result in doc_extractions.items()
+        },
+        "extraction_quality_flags": extraction_flags,
+        "quality_gate_triggered": quality_gate_triggered,
+        "triggered_rules_output": mediator.get("triggered_rules") or [],
+        "average_ocr_confidence": average_ocr_confidence(doc_extractions),
+        "low_confidence_page_count": sum(
+            page.low_confidence
+            for result in doc_extractions.values()
+            for page in result.pages
+        ),
+        "per_document_parse_seconds": {
+            role: result.elapsed_seconds for role, result in doc_extractions.items()
+        },
         "model_mode": _classify_model_mode(call_metrics),
         **call_metrics,
         **timings,
@@ -232,6 +270,22 @@ def summarize(results: list[dict[str, Any]]) -> dict[str, Any]:
         "median_total_seconds": round(sorted(total_times)[len(total_times) // 2], 3),
         "p95_total_seconds": percentile(total_times, 95),
         "average_parse_seconds": average("parse_seconds"),
+        "average_per_document_parse_seconds": {
+            role: round(
+                sum(float(row["per_document_parse_seconds"][role]) for row in results)
+                / len(results),
+                4,
+            )
+            for role in ("claim", "invoice", "policy")
+            if all("per_document_parse_seconds" in row for row in results)
+        },
+        "average_ocr_confidence": average("average_ocr_confidence"),
+        "low_confidence_review_rate": round(
+            sum(bool(row.get("quality_gate_triggered")) for row in results) / len(results), 4
+        ),
+        "quality_gate_triggered_cases": sum(
+            bool(row.get("quality_gate_triggered")) for row in results
+        ),
         "average_extraction_seconds": average("extraction_seconds"),
         "average_rag_seconds": average("rag_seconds"),
         "average_audit_seconds": average("audit_seconds"),

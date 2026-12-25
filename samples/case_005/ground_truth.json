@@ -1,0 +1,35 @@
+{
+  "case_id": "SAMPLE-005",
+  "category": "noisy_scan",
+  "documents": {
+    "claim": "claim.pdf",
+    "invoice": "invoice.pdf",
+    "policy": "policy.pdf"
+  },
+  "expected": {
+    "decision": "REVIEW",
+    "coverage_match": true,
+    "extracted_fields": {
+      "claim.claim_id": "CLM-2026-218221",
+      "claim.policy_number": "PL-2781034",
+      "invoice.vendor_name": "Northline Repair Group",
+      "invoice.invoice_date": "2026-04-05",
+      "claim.incident_date": "2026-04-07",
+      "claim.claimed_amount": 4200,
+      "policy.policy_number": "PL-2781034",
+      "policy.effective_date": "2025-07-04",
+      "policy.expiry_date": "2026-07-22",
+      "policy.deductible_amount": 500,
+      "policy.max_payout": 120000
+    },
+    "triggered_rules": [
+      "REQUIRED_INFORMATION_MISSING"
+    ],
+    "payout_amount": null,
+    "invoice_line_items_sum": 4200,
+    "invoice_stated_total": null,
+    "missing_fields": [
+      "invoice_amount"
+    ]
+  }
+}

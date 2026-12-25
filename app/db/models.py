@@ -93,6 +93,10 @@ def derive_flags_and_insights(c: Claim) -> tuple[list[str], list[str]]:
     if med.get("coverage_violation", 0) and float(med.get("coverage_violation", 0)) >= 0.45:
         flags.append("Possible coverage mismatch vs retrieved policy language")
 
+    quality_flags = med.get("quality_flags") or []
+    if quality_flags:
+        flags.append("Low-confidence or incomplete document extraction; manual review required")
+
     rationale = str(med.get("rationale") or "").strip()
     if rationale:
         insights.append(rationale)

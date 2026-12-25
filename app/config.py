@@ -42,6 +42,9 @@ class Settings(BaseSettings):
 
     # ============ Processing Settings ============
     min_text_chars_per_page: int = 40
+    ocr_min_confidence: float = 0.88
+    ocr_min_text_chars: int = 20
+    ocr_page_limit: int = 30
 
     # ============ JWT Settings ============
     jwt_algorithm: str = "HS256"

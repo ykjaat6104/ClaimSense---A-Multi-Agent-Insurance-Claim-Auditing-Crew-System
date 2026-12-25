@@ -8,8 +8,9 @@ from sqlalchemy.orm import Session
 from app.db.models import Claim, User
 
 
-def get_claim(db: Session, claim_id: uuid.UUID) -> Claim | None:
-    return db.get(Claim, claim_id)
+def get_claim(db: Session, claim_id: uuid.UUID | str) -> Claim | None:
+    pk = uuid.UUID(str(claim_id)) if isinstance(claim_id, str) else claim_id
+    return db.get(Claim, pk)
 
 
 def create_claim(

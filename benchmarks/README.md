@@ -4,28 +4,29 @@ The benchmark is an offline developer tool. It is not exposed in the frontend an
 
 ## Document parsing support
 
-- Text/CSV: direct text read.
-- PDF: use its digital text layer when present; OCR sparse/scanned pages with RapidOCR.
+- Text/CSV: direct text read for user uploads and older local fixtures.
+- PDF: use its digital text layer when present; OCR sparse/scanned pages with RapidOCR and record per-page confidence/latency.
 - Images: RapidOCR via ONNX Runtime.
 - DOCX: extract paragraphs and table cells with `python-docx` (no OCR needed).
 
-RapidOCR is open-source and runs locally on CPU; the benchmark calls the configured Gemini model for extraction/audit, which may use quota and may receive transient 503s. Runs are sequential and include a pause between cases. It is okay to use `--case-id set11-clear-water` or `--limit 1` for a smoke run before running all 25.
+RapidOCR is open-source and runs locally on CPU; the benchmark calls the configured Gemini model for extraction/audit, which may use quota and may receive transient 503s. Runs are sequential and include a pause between cases. Use `--case-id EV-026` or `--limit 1` for a smoke run before running the full set.
 
 ## Cases and labels
 
-There are 25 entirely synthetic cases under `cases/set1` through `cases/set25`:
+There are 30 entirely synthetic PDF cases under `cases/case_001` through `cases/case_030`. Each directory contains exactly `claim.pdf`, `invoice.pdf`, `policy.pdf`, and `ground_truth.json`.
 
-- Sets 1–10: plain text
-- Sets 11–15: scanned-image PDFs (OCR path)
-- Sets 16–20: images (OCR path)
-- Sets 21–25: DOCX (direct text path)
+- Cases 001–010: clean valid claims
+- Cases 011–020: subtle date, invoice arithmetic, and buried policy-exclusion conflicts
+- Cases 021–025: incomplete documents
+- Cases 026–030: degraded scan PDFs, with expected approve/review outcomes
+- Policy forms are 5–8 pages, with coverage terms, schedules, limits, deductibles, and case-specific provisions
 
 Each `ground_truth.json` labels a decision, a simple policy-match proxy, and document fields. Those labels are synthetic test expectations—not expert-validated real insurance outcomes.
 
-To regenerate sets 1–10 labels and sets 11–25 documents:
+To replace/regenerate the ignored benchmark cases and the five mixed sample cases:
 
 ```bash
-python benchmarks/generate_cases.py
+python scripts/generate_eval_dataset.py
 ```
 
 ## Run
@@ -33,10 +34,10 @@ python benchmarks/generate_cases.py
 Run one OCR case first:
 
 ```bash
-python benchmarks/run_benchmark.py --case-id set11-clear-water
+python benchmarks/run_benchmark.py --case-id EV-026
 ```
 
-Run all 25 cases:
+Run all 30 cases:
 
 ```bash
 python benchmarks/run_benchmark.py

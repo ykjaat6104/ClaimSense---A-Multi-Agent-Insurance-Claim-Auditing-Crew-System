@@ -1,0 +1,34 @@
+{
+  "case_id": "SAMPLE-002",
+  "category": "subtle_conflict",
+  "documents": {
+    "claim": "claim.pdf",
+    "invoice": "invoice.pdf",
+    "policy": "policy.pdf"
+  },
+  "expected": {
+    "decision": "REJECT",
+    "coverage_match": false,
+    "extracted_fields": {
+      "claim.claim_id": "CLM-2026-260226",
+      "claim.policy_number": "PL-8566207",
+      "invoice.vendor_name": "Summit Restoration",
+      "invoice.invoice_date": "2026-04-04",
+      "claim.incident_date": "2026-03-01",
+      "claim.claimed_amount": 8300,
+      "invoice.total_amount": 8300,
+      "policy.policy_number": "PL-8566207",
+      "policy.effective_date": "2026-10-22",
+      "policy.expiry_date": "2027-07-27",
+      "policy.deductible_amount": 1000,
+      "policy.max_payout": 115000
+    },
+    "triggered_rules": [
+      "INCIDENT_OUTSIDE_POLICY_TERM"
+    ],
+    "payout_amount": null,
+    "invoice_line_items_sum": 8300,
+    "invoice_stated_total": 8300,
+    "missing_fields": []
+  }
+}

@@ -18,7 +18,7 @@ from app.services import gemini_client
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/v2/audit", tags=["multi-agent-audit"])
+router = APIRouter(prefix="/v2/audit", tags=["multi-agent-audit"])
 
 
 # ========== SCHEMAS ==========
