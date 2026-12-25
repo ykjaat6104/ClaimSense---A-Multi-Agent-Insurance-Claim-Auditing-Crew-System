@@ -1,237 +1,183 @@
-"""
-Integration tests for multi-agent workflow.
-Tests agent interactions, state management, and orchestration.
-"""
+"""Integration tests for the current claim auditing orchestration path."""
+
+import uuid
+from contextlib import ExitStack
+from unittest.mock import patch
 
 import pytest
-from unittest.mock import patch, AsyncMock
-import uuid
+
+from app.agents.orchestrator import (
+    build_claim_audit_graph_compiled,
+    conditional_route_after_audit,
+    run_claim_audit_workflow,
+)
+from app.db import crud
+from app.services.celery_tasks import process_claim_audit_task
 
 
 @pytest.mark.integration
 class TestMultiAgentWorkflow:
-    """Integration tests for the complete audit workflow."""
-    
-    @pytest.mark.asyncio
-    async def test_full_audit_workflow(self, sample_audit_state):
-        """Test complete audit workflow from start to finish."""
-        from app.agents.orchestrator import run_claim_audit_workflow
-        
-        state = sample_audit_state
-        
-        with patch('app.services.hybrid_rag_service.retrieve_policy_context') as mock_hybrid:
-            mock_hybrid.return_value.chunks = ["Sample policy excerpt"]
-            mock_hybrid.return_value.method_used = "hybrid_graph"
-            mock_hybrid.return_value.clause_relationships = {}
-            with patch('app.agents.nodes.gemini_client'):
-                # Run workflow
-                    result = run_claim_audit_workflow(
-                        claim_id=str(uuid.uuid4()),
-                        user_id="test-user",
-                        policy_id="test-policy",
-                        structured_claim=state.get("structured_claim", {}),
-                        structured_invoice=state.get("structured_invoice", {}),
-                        structured_policy=state.get("structured_policy", {}),
-                        raw_claim_text=state.get("raw_claim_text", ""),
-                        raw_invoice_text=state.get("raw_invoice_text", ""),
-                        raw_policy_text=state.get("raw_policy_text", ""),
+    """LangGraph workflow wiring and conditional routing."""
+
+    def test_graph_compiles_with_all_nodes(self):
+        graph = build_claim_audit_graph_compiled()
+        assert {"policy_analyst", "data_miner", "fraud_auditor", "judge"}.issubset(graph.nodes)
+
+    def test_route_to_judge_when_evidence_is_sufficient(self, sample_audit_state):
+        assert conditional_route_after_audit(sample_audit_state) == "judge"
+
+    def test_run_workflow_returns_final_state(self, sample_audit_state):
+        node_outputs = {
+            "policy_analyst": {
+                "extracted_clauses": {"is_covered": True},
+                "policy_coverage_limits": 50000,
+                "applicable_deductibles": 500,
+                "rag_chunks": ["Covered"],
+                "rag_method_used": "hybrid_graph",
+            },
+            "data_miner": {"database_alerts": [], "customer_history": {}},
+            "fraud_auditor": {"suspicious_flags": [], "risk_assessment": {}},
+            "judge": {
+                "final_verdict": "APPROVED",
+                "payout_amount": 4500,
+                "risk_score": 10,
+                "fraud_probability": 5,
+                "decision_rationale": "Covered loss",
+            },
+        }
+        node_function_names = {
+            "policy_analyst": "policy_analyst_node",
+            "data_miner": "data_miner_node",
+            "fraud_auditor": "fraud_auditor_node",
+            "judge": "judge_node",
+        }
+        with ExitStack() as stack:
+            for name, result in node_outputs.items():
+                stack.enter_context(
+                    patch(
+                        f"app.agents.orchestrator.{node_function_names[name]}",
+                        return_value=result,
                     )
-        
-        assert result is not None
-        assert result.get("final_verdict") in ["APPROVED", "DENIED", "ESCALATED", "PENDING"]
-    
-    @pytest.mark.asyncio
-    async def test_agent_state_flow(self, sample_audit_state):
-        """Test that state flows correctly through all agents."""
-        from app.agents.nodes import (
-            policy_analyst_node,
-            data_miner_node,
-            fraud_auditor_node,
-            judge_node,
-        )
-        
-        state = sample_audit_state
-        
-        with patch('app.services.hybrid_rag_service.retrieve_policy_context') as mock_hybrid:
-            mock_hybrid.return_value.chunks = ["Sample policy excerpt"]
-            mock_hybrid.return_value.method_used = "hybrid_graph"
-            mock_hybrid.return_value.clause_relationships = {}
-            with patch('app.agents.nodes.gemini_client'):
-                # Run through agents sequentially
-                state_after_analyst = policy_analyst_node(state)
-                assert state_after_analyst is not None
-                
-                state_after_miner = data_miner_node(state_after_analyst)
-                assert state_after_miner is not None
-                
-                state_after_auditor = fraud_auditor_node(state_after_miner)
-                assert state_after_auditor is not None
-                
-                final_state = judge_node(state_after_auditor)
-                assert final_state is not None
-    
-    def test_conditional_routing(self, sample_audit_state):
-        """Test conditional routing logic based on fraud evidence."""
-        from app.agents.orchestrator import conditional_route_after_audit
-        
-        # Test routing for sufficient evidence
-        state_with_evidence: dict = dict(sample_audit_state)
-        state_with_evidence["suspicious_flags"] = [
-            "void clause triggered",
-            "excluded damage type",
-        ]
-        state_with_evidence["iteration_count"] = 0
-        state_with_evidence["extracted_clauses"] = {"is_covered": False}
-        state_with_evidence["risk_assessment"] = {}
-        
-        route = conditional_route_after_audit(state_with_evidence)
-        assert route is not None
+                )
+            state = run_claim_audit_workflow(
+                claim_id="EV-INT-001",
+                user_id="test-user",
+                policy_id="test-policy",
+                structured_claim=sample_audit_state["structured_claim"],
+                structured_invoice=sample_audit_state["structured_invoice"],
+                structured_policy=sample_audit_state["structured_policy"],
+            )
+
+        assert state["final_verdict"] == "APPROVED"
+        assert state["payout_amount"] == 4500
+        assert state["errors"] == []
 
 
 @pytest.mark.integration
 class TestDatabaseIntegration:
-    """Integration tests for database operations."""
-    
-    def test_claim_creation_and_retrieval(self, db, sample_user, sample_policy):
-        """Test creating and retrieving claims."""
-        from app.db import crud
-        
-        claim_data = {
-            "user_id": sample_user.id,
-            "policy_id": sample_policy.id,
-            "claim_number": "CLM-TEST-INT-001",
-            "incident_description": "Integration test incident",
-            "claimed_amount": 5000.00,
-            "status": "pending",
-        }
-        
-        # Create
-        created = crud.create_claim(db, claim_data)
-        assert created is not None
-        
-        # Retrieve
-        retrieved = crud.get_claim(db, created.id)
-        assert retrieved.claim_number == "CLM-TEST-INT-001"
-    
-    def test_claim_update_integration(self, db, sample_claim):
-        """Test updating claim through database."""
-        from app.db import crud
-        
-        update_data = {
-            "status": "completed",
-            "decision": "APPROVED",
-            "risk_score": 25,
-        }
-        
-        updated = crud.update_claim(db, sample_claim.id, update_data)
-        
-        assert updated.status == "completed"
-        assert updated.decision == "APPROVED"
-    
-    def test_policy_claim_relationship(self, db, sample_user, sample_policy, sample_claim):
-        """Test relationship between policies and claims."""
-        from app.db import crud
-        
-        # Get claims for policy
-        claims = crud.get_policy_claims(db, sample_policy.id)
-        
-        assert isinstance(claims, list)
-        assert any(c.id == sample_claim.id for c in claims)
+    """CRUD helpers used by the claim pipeline."""
+
+    def test_claim_creation_and_retrieval(self, db, sample_user):
+        claim = crud.create_claim(
+            db,
+            owner_username=sample_user.username,
+            claim_path="/tmp/claim.pdf",
+            invoice_path="/tmp/invoice.pdf",
+            policy_path="/tmp/policy.pdf",
+        )
+        assert crud.get_claim(db, claim.id) is not None
+        assert crud.get_owned_claim(db, claim.id, sample_user.username) is not None
+        assert crud.get_owned_claim(db, claim.id, "other-user") is None
+
+    def test_append_log_and_adjuster_action(self, db, sample_claim):
+        crud.append_log(db, sample_claim, "Document extraction complete")
+        assert "Document extraction complete" in sample_claim.processing_logs
+
+        updated = crud.set_adjuster_action(db, sample_claim, "approve")
+        assert updated.adjuster_action == "approve"
+        assert updated.adjuster_action_at is not None
 
 
 @pytest.mark.integration
 class TestAPIIntegration:
-    """Integration tests for API endpoints."""
-    
+    """Trigger endpoint followed by status polling."""
+
     def test_audit_trigger_to_status_flow(self, client, sample_claim, auth_headers):
-        """Test triggering audit and checking status."""
-        # Trigger audit
-        trigger_response = client.post(
-            f"/api/v2/audit/trigger?claim_id={sample_claim.id}",
-            headers=auth_headers
-        )
-        
-        if trigger_response.status_code in [200, 202]:
-            # Get status
-            status_response = client.get(
-                f"/api/v2/audit/status/{sample_claim.id}",
-                headers=auth_headers
+        with (
+            patch("app.api.multi_agent_routes._trigger_celery_audit", return_value=None),
+            patch("app.api.multi_agent_routes._trigger_multi_agent_audit_background"),
+        ):
+            trigger = client.post(
+                f"/api/v2/audit/trigger?claim_id={sample_claim.id}",
+                headers=auth_headers,
             )
-            
-            assert status_response.status_code == 200
-            data = status_response.json()
-            assert data["status"] in [
-                "queued",
-                "processing",
-                "completed",
-                "pending"
-            ]
+        assert trigger.status_code == 200
+        assert trigger.json()["status"] == "queued"
 
-
-@pytest.mark.integration
-class TestExternalServiceIntegration:
-    """Integration tests for external services."""
-    
-    def test_web_search_in_fraud_detection(self, sample_audit_state):
-        """Test web search integration in fraud detection."""
-        from app.agents.nodes import fraud_auditor_node
-        
-        state = dict(sample_audit_state)
-        state["structured_claim"] = {"claimed_amount": 15000.00, "incident_type": "water damage"}
-        state["structured_invoice"] = {"total_amount": 15000.00, "vendor_name": "Test Shop"}
-        state["policy_coverage_limits"] = 50000.0
-        state["database_alerts"] = []
-        
-        with patch('app.agents.tools.search_market_price') as mock_search:
-            mock_search.return_value = {}
-            
-            result = fraud_auditor_node(state)
-            
-            assert result is not None
-            suspicious_flags = result.get("suspicious_flags", [])
-            assert len(suspicious_flags) >= 0
+        status = client.get(
+            f"/api/v2/audit/status/{sample_claim.id}",
+            headers=auth_headers,
+        )
+        assert status.status_code == 200
+        assert status.json()["status"] == "processing"
 
 
 @pytest.mark.integration
 class TestCeleryIntegration:
-    """Integration tests for Celery task queue."""
-    
-    def test_celery_task_creation(self):
-        """Test that Celery tasks can be created."""
-        from app.services.celery_tasks import process_claim_audit_task
-        
-        # Mock task
-        with patch('app.services.celery_tasks.celery_app.send_task'):
-            # Should not raise
-            task = process_claim_audit_task.delay("test-claim-id")
-            assert task is not None
+    """Celery task maps workflow output back to the claim record."""
+
+    def test_process_claim_audit_task(self, db, sample_claim, sample_audit_state):
+        claim_id = sample_claim.id
+        fake_result = {
+            "final_verdict": "APPROVED",
+            "payout_amount": 4500,
+            "risk_score": 10,
+            "fraud_probability": 5,
+            "decision_rationale": "Covered loss",
+            "justification_matrix": {"coverage_match": 1.0},
+        }
+        with (
+            patch("app.services.celery_tasks.session.new_db_session", return_value=db),
+            patch("app.services.celery_tasks.run_claim_audit_workflow", return_value=fake_result),
+        ):
+            result = process_claim_audit_task(
+                claim_id=str(sample_claim.id),
+                user_id="test-user",
+                policy_id="test-policy",
+                structured_claim=sample_audit_state["structured_claim"],
+                structured_invoice=sample_audit_state["structured_invoice"],
+                structured_policy=sample_audit_state["structured_policy"],
+            )
+
+        assert result["status"] == "success"
+        assert result["verdict"] == "APPROVED"
+        reloaded = crud.get_claim(db, claim_id)
+        assert reloaded.decision == "APPROVED"
+        assert reloaded.status == "completed"
 
 
 @pytest.mark.integration
 class TestDataFlow:
-    """Test data flow through the system."""
-    
-    def test_claim_data_preservation(self, db, sample_user, sample_policy):
-        """Test that claim data is preserved through workflow."""
-        from app.db import crud
-        
-        original_amount = 7500.00
-        claim_data = {
-            "user_id": sample_user.id,
-            "policy_id": sample_policy.id,
-            "claim_number": "CLM-DATA-FLOW-001",
-            "incident_description": "Test data flow",
-            "claimed_amount": original_amount,
-            "status": "pending",
+    """Claim metadata survives persistence round-trips."""
+
+    def test_claim_data_preservation(self, db, sample_user):
+        claim_id = uuid.uuid4()
+        crud.create_claim(
+            db,
+            claim_id=claim_id,
+            owner_username=sample_user.username,
+            claim_path="/tmp/claim.pdf",
+            invoice_path="/tmp/invoice.pdf",
+            policy_path="/tmp/policy.pdf",
+        )
+        claim = crud.get_claim(db, claim_id)
+        claim.mediator_output = {
+            "decision": "REVIEW",
+            "quality_flags": ["claim:LOW_CONFIDENCE_PAGE:1"],
         }
-        
-        # Create
-        claim = crud.create_claim(db, claim_data)
+        db.add(claim)
         db.commit()
-        
-        # Retrieve
-        retrieved = crud.get_claim(db, claim.id)
-        
-        # Verify data integrity
-        assert retrieved.claimed_amount == original_amount
-        assert retrieved.user_id == sample_user.id
+        db.expire_all()
+
+        reloaded = crud.get_claim(db, claim_id)
+        assert reloaded.mediator_output["quality_flags"] == ["claim:LOW_CONFIDENCE_PAGE:1"]
