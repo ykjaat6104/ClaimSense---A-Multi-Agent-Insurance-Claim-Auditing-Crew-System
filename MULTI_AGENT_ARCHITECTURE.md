@@ -30,15 +30,19 @@ Claim Input -> Extraction -> State Management
 
 The first stage normalizes raw claim artifacts into structured inputs.
 
-- Claim documents are converted to text.
+- Claim documents are converted to text, with per-page source, RapidOCR confidence, latency, and quality flags recorded (`ocr_confidence=None` for digital text pages).
 - Invoice and policy text are extracted.
 - Optional evidence documents are appended as supporting context.
 - Optional historical claim data is loaded as structured context.
+- An ingestion quality gate forces `REVIEW` with explicit `triggered_rules` when pages are low-confidence/empty or a labeled amount is not confirmed in the source text (a bare total label or a line-item amount cannot stand in for a stated total).
+- Deterministic decision signals (policy number, policy term, max payout, claim/invoice amounts, invoice arithmetic, missing critical fields, and relevant exclusion hints) drive guardrails applied before the quality gate: hard violations force `REJECT`, missing critical fields force `REVIEW`, and complete consistent claims with no relevant exclusion evidence are promoted from LLM-default `REVIEW` to `APPROVE`. Soft `EXCLUSION_HINT_*` and `*_EXCLUSION_CHECK` notes do not block promotion.
 
 Relevant code paths:
 
 - [app/services/document_parser.py](app/services/document_parser.py)
 - [app/services/extraction.py](app/services/extraction.py)
+- [app/services/decision_signals.py](app/services/decision_signals.py)
+- [app/services/claim_pipeline.py](app/services/claim_pipeline.py)
 - [app/api/claims.py](app/api/claims.py)
 
 ### 3.2 State Management

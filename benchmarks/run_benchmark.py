@@ -16,7 +16,12 @@ if str(ROOT_DIR) not in sys.path:
 
 from app.agents.graph import run_agent_graph
 from app.services import extraction, gemini_client, risk_scoring
-from app.services.claim_pipeline import _apply_extraction_quality_gate, _source_contains_labeled_amount
+from app.services.claim_pipeline import (
+    _apply_deterministic_decision_guardrails,
+    _apply_extraction_quality_gate,
+    _source_contains_labeled_amount,
+)
+from app.services.decision_signals import compute_deterministic_signals
 from app.services.document_parser import extract_document, quality_flags_for_documents
 from app.services.hybrid_rag_service import retrieve_policy_context
 
@@ -165,6 +170,15 @@ def process_case(case_path: Path) -> dict[str, Any]:
         )
         timings["rag_seconds"] = time.perf_counter() - t0
 
+        signals = compute_deterministic_signals(
+            structured_claim=structured_claim,
+            structured_invoice=structured_invoice,
+            structured_policy=structured_policy,
+            raw_claim_text=claim_text,
+            raw_invoice_text=invoice_text,
+            raw_policy_text=policy_text,
+        )
+
         t0 = time.perf_counter()
         agent = run_agent_graph(
             claim_id=meta["case_id"],
@@ -172,16 +186,21 @@ def process_case(case_path: Path) -> dict[str, Any]:
             structured_invoice=structured_invoice,
             structured_policy=structured_policy,
             rag_chunks=rag.chunks,
+            deterministic_signals=signals,
         )
         timings["audit_seconds"] = time.perf_counter() - t0
     finally:
         call_metrics = gemini_client.stop_request_metrics(metrics_token)
 
     mediator = dict(agent.get("mediator_output") or {})
+    _apply_deterministic_decision_guardrails(mediator, signals)
     quality_gate_triggered = _apply_extraction_quality_gate(mediator, extraction_flags)
+    decision = str(mediator.get("decision") or "REVIEW").upper()
+    if decision not in {"APPROVE", "REJECT", "REVIEW"}:
+        decision = "REVIEW"
+    mediator["decision"] = decision
     risk = risk_scoring.compute_risk_score(mediator)
     fraud = risk_scoring.fraud_probability_from_mediator(mediator, risk)
-    decision = str(mediator.get("decision") or "REVIEW").upper()
     expected = meta["expected"]
     raw_coverage_violation = mediator.get("coverage_violation")
     coverage_violation = float(raw_coverage_violation) if raw_coverage_violation is not None else 1.0
@@ -215,6 +234,7 @@ def process_case(case_path: Path) -> dict[str, Any]:
         "extraction_quality_flags": extraction_flags,
         "quality_gate_triggered": quality_gate_triggered,
         "triggered_rules_output": mediator.get("triggered_rules") or [],
+        "deterministic_signals": signals,
         "average_ocr_confidence": average_ocr_confidence(doc_extractions),
         "low_confidence_page_count": sum(
             page.low_confidence

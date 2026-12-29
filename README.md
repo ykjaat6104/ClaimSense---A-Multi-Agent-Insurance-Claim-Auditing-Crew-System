@@ -265,8 +265,11 @@ ClaimSense/
 - `app/services/rag_service.py`: vector and hybrid (vector+BM25) policy retrieval.
 - `app/services/policy_graph.py`: knowledge graph for clause extraction and relationship inference.
 - `app/services/hybrid_rag_service.py`: orchestrator that chooses graph-aware hybrid RAG (primary) or fallback methods.
-- `app/agents/graph.py`: runs the approve/reject/mediator workflow.
-- `app/services/risk_scoring.py`: turns mediator output into risk and fraud scores.
+- `app/agents/graph.py`: runs the LangGraph debate (Policy Analyst, Data Miner, Fraud Auditor, Judge) with reflection routing.
+- `app/services/risk_scoring.py`: turns the debate/mediator output into risk and fraud scores.
+- `app/services/document_parser.py`: extracts per-page text with source, RapidOCR confidence, latency, and quality flags; digital text pages keep `ocr_confidence=None`.
+- `app/services/decision_signals.py`: computes deterministic evidence (policy/dates/amounts, invoice arithmetic, missing critical fields, exclusion hints).
+- `app/services/claim_pipeline.py`: orchestrates extraction, hybrid RAG, agent debate, deterministic decision guardrails, and the ingestion quality gate that forces `REVIEW` with explicit rule evidence when extraction is incomplete or low-confidence. Hard violations force `REJECT`, missing critical fields force `REVIEW`, and complete consistent claims with no relevant exclusion evidence are promoted from LLM-default `REVIEW` to `APPROVE`.
 - `app/services/report_pdf.py`: renders the final PDF report.
 - `app/services/report_docx.py`: renders the final DOCX report.
 
@@ -275,22 +278,38 @@ ClaimSense/
 ### Authentication
 
 - `POST /api/auth/login` - log in with the demo or configured user.
+- `POST /api/auth/signup` - create a new user account.
 - `GET /api/auth/me` - return the authenticated user profile.
+- `GET /api/auth/profile`, `PUT /api/auth/profile` - read/update display name.
+- `POST /api/auth/profile/avatar`, `DELETE /api/auth/profile/avatar` - manage avatar upload.
 
 ### Claims
 
 - `POST /api/upload-claim` - upload claim, invoice, policy, extra docs, and evidence files (multipart).
 - `POST /api/claims/{claim_id}/process` - start async analysis.
+- `POST /api/process-claim/{claim_id}` - alias for starting claim analysis.
 - `GET /api/claims` - list recent claims.
 - `GET /api/claims/{claim_id}` - fetch full claim details.
 - `GET /api/claims/{claim_id}/status` - retrieve processing state and logs.
 - `GET /api/claims/{claim_id}/pdf` - download the generated PDF report.
 - `GET /api/claims/{claim_id}/docx` - download the generated DOCX report.
+- `GET /api/get-report/{claim_id}` (and `/pdf`) - report download aliases.
 - `GET /api/claims/compare?ids=...` - compare multiple claims.
+- `POST /api/claims/{claim_id}/adjuster-action` - record a human reviewer decision.
+
+### Multi-agent audit (API-only)
+
+These routes back the LangGraph workflow and are not yet wired into `web/src/`:
+
+- `POST /api/v2/audit/trigger?claim_id=...` - queue an audit run.
+- `GET /api/v2/audit/status/{claim_id}` - poll audit state and processing logs.
+- `GET /api/v2/audit/result/{claim_id}` - fetch a completed audit result.
+- `POST /api/v2/audit/compare/{claim_id}/with/{reference_claim_id}` - compare two audits.
 
 ### Health
 
 - `GET /health` - service and database health check.
+- `GET /api/health/gemini` - Gemini provider/fallback status.
 
 ## 🚀 Installation
 
@@ -300,7 +319,8 @@ ClaimSense/
 - Node.js 20 or newer
 - PostgreSQL 16 or a compatible PostgreSQL database
 - RapidOCR/ONNX models are installed through `app/requirements.txt`; no separate Tesseract system binary is required
-+- Render free web services have only 512 MB RAM: use the 30-page PDF limit, lazy RapidOCR initialization, and 2500px image resize; benchmark/package memory before larger OCR workloads
+- Render free web services have only 512 MB RAM: use the 30-page PDF limit (`OCR_PAGE_LIMIT`), lazy RapidOCR initialization, and 2500px image resize; benchmark/package memory before larger OCR workloads
+- OCR thresholds (`MIN_TEXT_CHARS_PER_PAGE`, `OCR_MIN_CONFIDENCE`, `OCR_MIN_TEXT_CHARS`) are configurable in `.env.example`; low-confidence or missing labeled totals route the claim to `REVIEW` with explicit rule evidence
 - A Gemini API key if you want the LLM-backed extraction and agent reasoning path enabled
 
 ### 1) Clone the repository
@@ -410,7 +430,20 @@ Run the Python test suite:
 pytest
 ```
 
-If you want coverage or focused checks, use the test files under `tests/unit`, `tests/integration`, and `tests/e2e`.
+Tests cover deterministic decision signals and guardrails, parser/quality metadata, ingestion quality gate, benchmark metrics, API/agent tools, fraud detection, and orchestration. For coverage or focused checks, use the files under `tests/unit` and `tests/integration`.
+
+### Synthetic dataset and benchmark
+
+`samples/case_001`–`case_005` are example 4-file case packages (`claim.pdf`, `invoice.pdf`, `policy.pdf`, `ground_truth.json`). The offline benchmark uses 30 generated PDF cases under the gitignored `benchmarks/cases/`:
+
+```bash
+python scripts/generate_eval_dataset.py        # regenerate cases 006-030 and sample cases
+python scripts/verify_eval_dataset.py          # verify schema, frozen cases 001-005, and parsed text facts
+python benchmarks/run_benchmark.py --case-id EV-026  # smoke run
+python benchmarks/run_benchmark.py                   # all 30 cases (uses Gemini quota)
+```
+
+Reports are written to the gitignored `benchmarks/results/`. Benchmark cases 001–005 are kept byte-for-byte (hashes in `scripts/frozen_cases_001_005.sha256`). The latest full 30-case `llm`-only run reached `decision_agreement=0.9667` (29/30), `policy_match_proxy_agreement=0.8667`, and `field_accuracy=0.9569` with zero generation/embedding fallbacks. See [benchmarks/README.md](benchmarks/README.md) for metric definitions, validation caveats, and expected OCR degradation on severe noisy scans.
 
 ## 🧰 Useful Commands
 
@@ -458,6 +491,7 @@ Deploy ClaimSense for free on Render (backend + PostgreSQL) and Vercel (frontend
    | `GEMINI_API_KEY` | Your Gemini API key |
 
 5. After setting the secrets, Render will automatically redeploy
+6. `render.yaml` already sets the non-secret defaults (including `DATABASE_URL` from the managed Postgres database and `OCR_*` thresholds). Note that Render does **not** import `.env` — use the keys in `.env.example` as your checklist when editing Environment variables in the dashboard.
 
 #### 2. Deploy the frontend on Vercel
 

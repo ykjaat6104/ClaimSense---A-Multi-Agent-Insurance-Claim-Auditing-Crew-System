@@ -4,6 +4,7 @@ import logging
 import re
 import uuid
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy.orm import Session
 
@@ -19,6 +20,7 @@ from app.services.document_parser import (
 
 from app.services.hybrid_rag_service import retrieve_policy_context
 from app.agents.graph import run_agent_graph
+from app.services.decision_signals import compute_deterministic_signals
 
 logger = logging.getLogger(__name__)
 
@@ -70,8 +72,116 @@ def _apply_extraction_quality_gate(mediator: dict, quality_flags: list[str]) -> 
     return True
 
 
+_COVERAGE_HARD_VIOLATIONS = frozenset({
+    "POLICY_NUMBER_MISMATCH",
+    "INCIDENT_OUTSIDE_POLICY_TERM",
+    "CLAIM_EXCEEDS_MAX_PAYOUT",
+})
+_SOFT_EXCLUSION_RULE_PATTERNS = ("EXCLUSION_HINT_", "EXCLUSION_HINTS_", "_EXCLUSION_CHECK")
+
+
+def _is_blocking_exclusion_rule(rule: str) -> bool:
+    """Soft EXCLUSION_HINT_* / *_EXCLUSION_CHECK notes are not exclusion determinations."""
+    return ("EXCLUSION" in rule or "FRAUD" in rule) and not any(
+        pattern in rule for pattern in _SOFT_EXCLUSION_RULE_PATTERNS
+    )
+
+
+def _apply_deterministic_decision_guardrails(mediator: dict, signals: dict[str, Any]) -> bool:
+    """Apply evidence-based decision guardrails before the extraction quality gate.
+
+    This prevents the LLM from defaulting to REVIEW on clean, consistent cases and
+    ensures clear violations are not softened into REVIEW.
+    """
+    if not signals:
+        return False
+    hard = list(signals.get("hard_violations") or [])
+    missing = list(signals.get("missing_critical_fields") or [])
+    current = str(mediator.get("decision") or "REVIEW").upper()
+    changed = False
+
+    if hard:
+        mediator["decision_before_guardrails"] = current
+        mediator["decision"] = "REJECT"
+        mediator["triggered_rules"] = sorted(set(mediator.get("triggered_rules") or []) | set(hard))
+        coverage_hard = [r for r in hard if r in _COVERAGE_HARD_VIOLATIONS]
+        if coverage_hard:
+            mediator["coverage_violation"] = max(_clamp_for_mediator(mediator.get("coverage_violation")), 0.9)
+        elif not (signals.get("relevant_exclusion_hints") or []) and not any(
+            _is_blocking_exclusion_rule(str(r)) for r in (mediator.get("triggered_rules") or [])
+        ):
+            # Invoice arithmetic is an invoice anomaly, not evidence of a coverage mismatch.
+            mediator["coverage_violation"] = min(_clamp_for_mediator(mediator.get("coverage_violation")), 0.3)
+        mediator["invoice_anomaly"] = max(
+            _clamp_for_mediator(mediator.get("invoice_anomaly")),
+            0.9 if "INVOICE_ARITHMETIC_MISMATCH" in hard else _clamp_for_mediator(mediator.get("invoice_anomaly")),
+        )
+        mediator["timing_suspicion"] = max(
+            _clamp_for_mediator(mediator.get("timing_suspicion")),
+            0.9 if "INCIDENT_OUTSIDE_POLICY_TERM" in hard else _clamp_for_mediator(mediator.get("timing_suspicion")),
+        )
+        mediator["missing_docs"] = max(_clamp_for_mediator(mediator.get("missing_docs")), 0.0)
+        mediator["uncertainty"] = min(_clamp_for_mediator(mediator.get("uncertainty")), 0.25)
+        mediator["rationale"] = (
+            str(mediator.get("rationale") or "").strip()
+            + f" Deterministic checks found hard violations: {', '.join(hard)}."
+        ).strip()
+        changed = current != "REJECT"
+    elif missing:
+        mediator["decision_before_guardrails"] = current
+        mediator["decision"] = "REVIEW"
+        mediator["triggered_rules"] = sorted(set(mediator.get("triggered_rules") or []) | {"REQUIRED_INFORMATION_MISSING"})
+        mediator["missing_docs"] = max(_clamp_for_mediator(mediator.get("missing_docs")), 0.7)
+        mediator["uncertainty"] = max(_clamp_for_mediator(mediator.get("uncertainty")), 0.55)
+        mediator["rationale"] = (
+            str(mediator.get("rationale") or "").strip()
+            + f" Required information is missing: {', '.join(missing)}."
+        ).strip()
+        changed = current != "REVIEW"
+    elif signals.get("core_checks_passed") and current == "REVIEW":
+        # LLM often defaults to REVIEW; promote to APPROVE only when deterministic evidence is
+        # complete and consistent and no relevant exclusion/fraud signals are present.
+        cov = _clamp_for_mediator(mediator.get("coverage_violation"))
+        inv = _clamp_for_mediator(mediator.get("invoice_anomaly"))
+        tim = _clamp_for_mediator(mediator.get("timing_suspicion"))
+        miss = _clamp_for_mediator(mediator.get("missing_docs"))
+        triggered = {str(r).upper() for r in (mediator.get("triggered_rules") or [])}
+        exclusion_like = any(_is_blocking_exclusion_rule(r) for r in triggered)
+        relevant_exclusions = signals.get("relevant_exclusion_hints") or []
+        # Promote clean, complete, internally consistent cases to APPROVE. The LLM often defaults
+        # to REVIEW for normal deductible/administrative notes or soft EXCLUSION_HINT_* notes;
+        # those are not decision-quality signals. Do not promote when there are relevant
+        # exclusion hints or explicit fraud/exclusion rules.
+        if not exclusion_like and not relevant_exclusions:
+            mediator["decision_before_guardrails"] = current
+            mediator["decision"] = "APPROVE"
+            mediator["coverage_violation"] = min(cov, 0.15)
+            mediator["invoice_anomaly"] = min(inv, 0.15)
+            mediator["timing_suspicion"] = min(tim, 0.15)
+            mediator["missing_docs"] = min(miss, 0.15)
+            mediator["uncertainty"] = min(_clamp_for_mediator(mediator.get("uncertainty")), 0.25)
+            # Keep useful soft notes but don't let them force REVIEW.
+            soft_rules = [r for r in (mediator.get("triggered_rules") or []) if str(r).upper() not in {"EXTRACTION_QUALITY_REVIEW", "REQUIRED_FACT_NOT_IN_SOURCE"}]
+            mediator["triggered_rules"] = sorted(set(soft_rules))
+            mediator["rationale"] = (
+                str(mediator.get("rationale") or "").strip()
+                + " Deterministic checks found no hard violations and required fields are consistent."
+            ).strip()
+            changed = True
+    return changed
+
+
+_PURE_AMOUNT_PATTERN = re.compile(r"^(?:\$|USD\s*|INR\s*)\s*\d[\d,]*(?:\.\d{1,2})?$", re.I)
+
+
 def _source_contains_labeled_amount(text: str, labels: tuple[str, ...]) -> bool:
-    """Require a source-labeled amount so line-item numbers cannot masquerade as totals."""
+    """Require a source-labeled amount so line-item numbers cannot masquerade as totals.
+
+    Noisy scans can OCR a right-aligned total before its left-aligned label. That
+    preceding standalone amount is only accepted when it is the third consecutive
+    pure currency amount (unit amount + line amount + total); a bare two-amount run
+    is just the last line item and does not confirm a stated total.
+    """
     lines = [line.strip() for line in text.splitlines()]
     label_pattern = re.compile(r"(?:" + "|".join(re.escape(label) for label in labels) + r")", re.I)
     amount_pattern = re.compile(r"(?:\$|USD\s*|INR\s*)\s*\d[\d,]*(?:\.\d{1,2})?", re.I)
@@ -82,6 +192,13 @@ def _source_contains_labeled_amount(text: str, labels: tuple[str, ...]) -> bool:
         if index + 1 < len(lines):
             candidates.append(lines[index + 1])
         if any(amount_pattern.search(candidate) for candidate in candidates):
+            return True
+        consecutive_amounts = 0
+        prev = index - 1
+        while prev >= 0 and _PURE_AMOUNT_PATTERN.match(lines[prev]):
+            consecutive_amounts += 1
+            prev -= 1
+        if consecutive_amounts >= 3:
             return True
     return False
 
@@ -205,17 +322,27 @@ def process_claim(db: Session, claim_id: uuid.UUID) -> Claim:
         _log(db, claim, f"Retrieved {len(chunks)} relevant policy excerpts ({hybrid_result.method_used}).")
 
         _log(db, claim, "Running risk analysis…")
+        signals = compute_deterministic_signals(
+            structured_claim=claim.structured_claim or {},
+            structured_invoice=claim.structured_invoice or {},
+            structured_policy=claim.structured_policy or {},
+            raw_claim_text=claim_text_raw,
+            raw_invoice_text=invoice_text,
+            raw_policy_text=policy_text,
+        )
         agent_out = run_agent_graph(
             claim_id=str(claim.id),
             structured_claim=claim.structured_claim or {},
             structured_invoice=claim.structured_invoice or {},
             structured_policy=claim.structured_policy or {},
             rag_chunks=chunks,
+            deterministic_signals=signals,
         )
         claim.approve_argument = agent_out.get("approve_argument")
         claim.reject_argument = agent_out.get("reject_argument")
         med = agent_out.get("mediator_output") or {}
         med = dict(med)
+        med["deterministic_signals"] = signals
         med["rag_method_used"] = hybrid_result.method_used
         med["rag_chunks_count"] = len(chunks)
         med["rag_chunks"] = chunks[:12]
@@ -229,6 +356,8 @@ def process_claim(db: Session, claim_id: uuid.UUID) -> Claim:
                 str(med.get("rationale") or "")
                 + " Policy retrieval was unavailable, so this result is low-confidence."
             ).strip()
+
+        _apply_deterministic_decision_guardrails(med, signals)
 
         if extraction_flags:
             _apply_extraction_quality_gate(med, extraction_flags)

@@ -14,19 +14,24 @@ class AgentState(TypedDict):
     structured_invoice: dict[str, Any]
     structured_policy: dict[str, Any]
     rag_chunks: list[str]
+    deterministic_signals: dict[str, Any]
     approve_argument: str
     reject_argument: str
     mediator_output: dict[str, Any]
 
 
 def _approve_node(state: AgentState) -> dict[str, Any]:
-    rag = "\n\n".join(state["rag_chunks"] or [])
-    sc = json.dumps(state["structured_claim"], indent=2)
-    si = json.dumps(state["structured_invoice"], indent=2)
-    sp = json.dumps(state["structured_policy"], indent=2)
+    rag = "\n\n".join(state.get("rag_chunks") or [])
+    sc = json.dumps(state.get("structured_claim") or {}, indent=2)
+    si = json.dumps(state.get("structured_invoice") or {}, indent=2)
+    sp = json.dumps(state.get("structured_policy") or {}, indent=2)
+    signals = json.dumps(state.get("deterministic_signals") or {}, indent=2)
     prompt = f"""You are the APPROVE agent in an insurer's claim review workflow.
 Argue why this claim should be treated as VALID / COVERED / approvable from a fair underwriting perspective.
-Reference retrieved policy snippets when helpful. Be concise but specific.
+Use deterministic signals as ground truth; do not invent missing facts. If signals show a hard violation or critical missing field, acknowledge it.
+
+Deterministic signals (ground truth):
+{signals}
 
 Structured claim JSON:
 {sc}
@@ -46,13 +51,17 @@ Write 2–4 short paragraphs of plain text (no JSON)."""
 
 
 def _reject_node(state: AgentState) -> dict[str, Any]:
-    rag = "\n\n".join(state["rag_chunks"] or [])
-    sc = json.dumps(state["structured_claim"], indent=2)
-    si = json.dumps(state["structured_invoice"], indent=2)
-    sp = json.dumps(state["structured_policy"], indent=2)
+    rag = "\n\n".join(state.get("rag_chunks") or [])
+    sc = json.dumps(state.get("structured_claim") or {}, indent=2)
+    si = json.dumps(state.get("structured_invoice") or {}, indent=2)
+    sp = json.dumps(state.get("structured_policy") or {}, indent=2)
+    signals = json.dumps(state.get("deterministic_signals") or {}, indent=2)
     prompt = f"""You are the RISK / REJECT agent for fraud and leakage detection.
 Argue why this claim should be denied, heavily reviewed, or escalated.
-Consider inflated invoices, duplicate patterns (if hinted), coverage mismatch, suspicious timing vs policy dates, missing docs.
+Use deterministic signals as ground truth. Cite concrete issues (policy mismatch, out-of-term, arithmetic mismatch, missing critical docs, exclusion hints). Do not invent missing facts.
+
+Deterministic signals (ground truth):
+{signals}
 
 Structured claim JSON:
 {sc}
@@ -72,13 +81,22 @@ Write 2–4 short paragraphs of plain text (no JSON)."""
 
 
 def _mediator_node(state: AgentState) -> dict[str, Any]:
+    signals = json.dumps(state.get("deterministic_signals") or {}, indent=2)
     prompt = f"""You are the MEDIATOR. Combine the approve and reject positions into a single decision support outcome.
+
+Deterministic signals (ground truth; do NOT contradict them):
+{signals}
 
 APPROVE agent:
 {state.get("approve_argument", "")}
 
 REJECT / RISK agent:
 {state.get("reject_argument", "")}
+
+Decision rules:
+- APPROVE: no hard violations, no critical missing fields, amounts/policy/dates are consistent, and evidence supports coverage.
+- REJECT: a clear hard violation is present (policy number mismatch, incident outside policy term, claim exceeds max payout, invoice arithmetic mismatch, or explicit exclusion supported by evidence).
+- REVIEW: evidence is incomplete/ambiguous, critical fields are missing, or signals conflict in a way that needs a human.
 
 Return ONLY valid JSON with keys:
 decision (string: one of APPROVE, REJECT, REVIEW),
@@ -87,11 +105,13 @@ invoice_anomaly (number 0-1),
 timing_suspicion (number 0-1),
 missing_docs (number 0-1),
 historical_pattern (number 0-1),
+uncertainty (number 0-1),
 fraud_probability (integer 0-100),
+triggered_rules (array of short rule IDs, may be empty),
 rationale (string, 2-4 sentences).
 
-Use REVIEW when uncertain. Numbers should reflect evidence strength."""
-    out = gemini_client.generate_json(prompt, temperature=0.2)
+Keep scores consistent with the decision. Numbers should reflect evidence strength."""
+    out = gemini_client.generate_json(prompt, temperature=0.1)
     return {"mediator_output": out}
 
 
@@ -114,6 +134,7 @@ def run_agent_graph(
     structured_invoice: dict[str, Any],
     structured_policy: dict[str, Any],
     rag_chunks: list[str],
+    deterministic_signals: dict[str, Any] | None = None,
 ) -> AgentState:
     graph = build_agent_graph()
     initial: AgentState = {
@@ -122,6 +143,7 @@ def run_agent_graph(
         "structured_invoice": structured_invoice,
         "structured_policy": structured_policy,
         "rag_chunks": rag_chunks,
+        "deterministic_signals": deterministic_signals or {},
         "approve_argument": "",
         "reject_argument": "",
         "mediator_output": {},

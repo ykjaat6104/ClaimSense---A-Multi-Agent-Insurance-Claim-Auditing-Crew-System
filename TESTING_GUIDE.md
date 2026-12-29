@@ -5,7 +5,7 @@
 ClaimSense now includes comprehensive testing infrastructure with unit tests, integration tests, and end-to-end tests.
 
 **Test Coverage Target**: 80%+
-**Current Test Count**: 50+ tests
+**Current Test Count**: 121 tests (113 unit + 8 integration)
 **Test Framework**: pytest
 
 ---
@@ -64,33 +64,26 @@ python run_tests.py --lf
 
 ```
 tests/
-├── conftest.py                     # Pytest configuration & fixtures
-├── pytest.ini                      # Pytest settings
+├── conftest.py                              # Shared fixtures: in-memory SQLite, client, JWT auth, audit state
 │
-├── unit/                           # Unit tests
-│   ├── __init__.py
-│   ├── test_agents_nodes.py        # Agent node tests
-│   ├── test_tools.py               # Tool function tests
-│   ├── test_api_endpoints.py       # API endpoint tests
-│   ├── test_fraud_detection.py     # Fraud detection tests (TODO)
-│   ├── test_database.py            # Database model tests (TODO)
-│   └── test_validation.py          # Schema validation tests (TODO)
+├── unit/                                    # 113 unit tests
+│   ├── test_agents_nodes.py                 # LangGraph nodes and conditional routing
+│   ├── test_api_endpoints.py                # /api/claims and /api/v2/audit endpoints + auth
+│   ├── test_benchmark_extraction_metadata.py # Benchmark per-document/per-page metadata
+│   ├── test_benchmark_metrics.py            # Benchmark summary and fact-recovery metrics
+│   ├── test_decision_signals.py             # Deterministic signals and decision guardrails
+│   ├── test_document_parser.py              # PyMuPDF/RapidOCR extraction and quality flags
+│   ├── test_extraction_quality_gate.py      # Ingestion quality gate and labeled-amount check
+│   ├── test_file_validation.py              # Upload validation
+│   ├── test_fraud_detection.py              # Fraud detection engine
+│   ├── test_gemini_health.py                # Gemini provider status
+│   └── test_tools.py                        # Agent tools, Gemini client wrappers, fraud helpers
 │
-├── integration/                    # Integration tests
-│   ├── __init__.py
-│   ├── test_orchestrator.py        # Workflow integration tests
-│   ├── test_database_flow.py       # Database flow tests (TODO)
-│   ├── test_api_flow.py            # API integration tests (TODO)
-│   └── test_services.py            # Service integration tests (TODO)
+├── integration/                             # 8 integration tests
+│   └── test_orchestrator.py                 # Graph wiring, CRUD, API trigger->status, Celery task
 │
-├── e2e/                            # End-to-end tests
-│   ├── __init__.py
-│   ├── test_full_workflow.py       # Full claim audit workflow (TODO)
-│   ├── test_performance.py         # Performance benchmarks (TODO)
-│   └── test_error_scenarios.py     # Error handling (TODO)
-│
-└── fixtures/                       # Shared test data
-    └── sample_data.py              # Sample claims, policies (TODO)
+├── e2e/                                     # Reserved for end-to-end tests
+└── fixtures/                                # Reserved for shared fixture modules
 ```
 
 ---
@@ -160,59 +153,54 @@ def test_something(db):
     db.commit()
 ```
 
-**`client`** - FastAPI TestClient with mocked DB
+**`client`** - FastAPI TestClient with in-memory SQLite DB dependency override
 ```python
-def test_api(client, auth_headers):
-    response = client.get("/api/v2/audit/status/123", headers=auth_headers)
+def test_api(client, sample_claim, auth_headers):
+    response = client.get(f"/api/v2/audit/status/{sample_claim.id}", headers=auth_headers)
     assert response.status_code == 200
 ```
 
 ### Test Data Fixtures
 
-**`sample_user`** - Test user
+**`sample_user`** - Test user created via `crud.create_user`
 ```python
-def test_claims(db, sample_user):
+def test_claims(sample_user):
     assert sample_user.id is not None
 ```
 
-**`sample_policy`** - Test insurance policy
+**`sample_claim` / `sample_claim_high_risk`** - Test claims owned by `sample_user`
 ```python
-def test_policy(db, sample_policy):
-    assert sample_policy.policy_number == "POL-2024-001"
+def test_audit(sample_claim):
+    assert sample_claim.structured_claim["claimed_amount"] == 8500.00
 ```
 
-**`sample_claim`** - Test claim
-```python
-def test_audit(db, sample_claim):
-    assert sample_claim.claimed_amount == 8500.00
-```
-
-**`sample_audit_state`** - Test audit state
+**`sample_audit_state`** - Current `ClaimAuditState` TypedDict payload
 ```python
 def test_state(sample_audit_state):
-    assert sample_audit_state.claim_id == "test-claim-001"
+    assert sample_audit_state["claim_id"] == "test-claim-001"
 ```
 
 ### Mock Fixtures
 
-**`mock_gemini_client`** - Mocked LLM
+**`mock_gemini_client`** - Mock of the synchronous `app.services.gemini_client`
 ```python
 def test_llm(mock_gemini_client):
     result = mock_gemini_client.generate_json("prompt")
     assert result == {"mock": "json_response"}
 ```
 
-**`mock_web_search`** - Mocked web search
+**`mock_web_search`** - Mock of `WebSearchService` (returns dicts such as `{"fair_market_value": 150.00}`)
 ```python
 def test_search(mock_web_search):
-    price = mock_web_search.search_market_price("repair")
-    assert price == 150.00
+    result = mock_web_search.search_market_price("rear bumper", "auto")
+    assert result["fair_market_value"] == 150.00
 ```
 
-**`auth_headers`** - Authorization headers
+**`auth_headers`** - Real JWT bearer headers signed with `settings.claimsense_auth_secret`
 ```python
-def test_auth(client, auth_headers):
-    response = client.get("/api/v2/audit/status/123", headers=auth_headers)
+def test_auth(client, sample_claim, auth_headers):
+    response = client.get(f"/api/v2/audit/status/{sample_claim.id}", headers=auth_headers)
+    assert response.status_code == 200
 ```
 
 ---
@@ -483,31 +471,20 @@ touch tests/e2e/__init__.py
 
 ## Next Test Development
 
-### TODO: More Tests Needed
+### Implemented coverage
 
-1. **Unit Tests:**
-   - [ ] Fraud detection algorithms
-   - [ ] Database model validations
-   - [ ] API schema validation
-   - [ ] Error handling edge cases
+- [x] Fraud detection algorithms (`test_fraud_detection.py`, `test_tools.py`)
+- [x] API endpoints, JWT auth, and error handling (`test_api_endpoints.py`)
+- [x] Document parsing, OCR metadata, and ingestion quality gate (`test_document_parser.py`, `test_extraction_quality_gate.py`)
+- [x] Deterministic decision signals, invoice arithmetic checks, and decision guardrails (`test_decision_signals.py`)
+- [x] Benchmark metrics and per-page extraction metadata (`test_benchmark_metrics.py`, `test_benchmark_extraction_metadata.py`)
+- [x] Database CRUD, LangGraph wiring, API trigger→status flow, and Celery task mapping (`test_orchestrator.py`)
 
-2. **Integration Tests:**
-   - [ ] Database transaction flows
-   - [ ] API endpoint integration
-   - [ ] Service layer interactions
-   - [ ] Celery task execution
+### Remaining test gaps
 
-3. **End-to-End Tests:**
-   - [ ] Complete audit workflow
-   - [ ] Error recovery scenarios
-   - [ ] Performance benchmarks
-   - [ ] Stress testing
-
-4. **Performance Tests:**
-   - [ ] Agent processing time
-   - [ ] Database query performance
-   - [ ] API response times
-   - [ ] Memory usage
+1. **Unit tests:** database model/constraint validations, Pydantic schema validation, upload edge cases beyond `test_file_validation.py`.
+2. **Integration tests:** full PDF-upload → extraction → RAG → agent graph → PDF report flow on real sample case packages.
+3. **End-to-end tests:** complete UI/API workflow, error recovery, and stress/performance runs (offline benchmark in `benchmarks/` covers timing and extraction fidelity separately).
 
 ---
 
@@ -557,10 +534,10 @@ pytest tests/ --durations=10
 ## Test Statistics
 
 ```
-Total Tests: 50+
-  - Unit Tests: 35+
-  - Integration Tests: 10+
-  - End-to-End Tests: 5+
+Total Tests: 121
+  - Unit Tests: 113
+  - Integration Tests: 8
+  - End-to-End Tests: 0 (reserved)
 
 Coverage Target: 80%+
 Expected Coverage by Component:

@@ -33,6 +33,16 @@ services:
         value: ./reports
       - key: MIN_TEXT_CHARS_PER_PAGE
         value: "40"
+      - key: OCR_MIN_CONFIDENCE
+        value: "0.88"
+      - key: OCR_MIN_TEXT_CHARS
+        value: "20"
+      - key: OCR_PAGE_LIMIT
+        value: "30"
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
+      - key: GEMINI_EMBEDDING_MODEL
+        value: models/gemini-embedding-001
       - key: LOG_LEVEL
         value: INFO
       - key: CLAIMSENSE_AUTH_SECRET

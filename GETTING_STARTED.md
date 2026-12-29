@@ -72,12 +72,18 @@ CORS_ORIGINS=https://app.example.com    # Your frontend domain
 ```bash
 JWT_ALGORITHM=HS256                       # JWT signing algorithm
 JWT_EXPIRATION_HOURS=168                 # Token lifetime (7 days)
-UPLOAD_DIR=/app/uploads                  # Upload directory
-REPORTS_DIR=/app/reports                 # Reports directory
-MIN_TEXT_CHARS_PER_PAGE=40                # OCR quality threshold
+UPLOAD_DIR=./uploads                      # Upload directory
+REPORTS_DIR=./reports                     # Reports directory
+MIN_TEXT_CHARS_PER_PAGE=40                # Minimum embedded text chars per PDF page before OCR
+OCR_MIN_CONFIDENCE=0.88                  # RapidOCR page confidence threshold (below -> REVIEW)
+OCR_MIN_TEXT_CHARS=20                     # Minimum extracted chars per page
+OCR_PAGE_LIMIT=30                         # Max PDF pages parsed (memory guard)
+GEMINI_MODEL=gemini-2.5-flash             # Extraction/agent model
+GEMINI_EMBEDDING_MODEL=models/gemini-embedding-001
+TAVILY_API_KEY=                           # Optional web-search enrichment
 ```
 
-See `.env.example` for all available options with descriptions.
+See `.env.example` for the full key list. `.env` is gitignored; Render does not import it — copy the key/value pairs into Render Dashboard → Environment, using the Render Postgres connection string for `DATABASE_URL`, your Vercel URL in `CORS_ORIGINS`, and `ENVIRONMENT=production`.
 
 ## Testing the Setup
 

@@ -55,3 +55,18 @@ def test_total_is_only_accepted_when_source_labels_the_amount():
     assert not _source_contains_labeled_amount(
         "Line amount\n$1,250.00\nStated total\n", ("stated total",)
     )
+
+
+def test_total_labeled_after_amount_on_noisy_scan():
+    """RapidOCR can read a right-aligned total before its left-aligned label."""
+    assert _source_contains_labeled_amount(
+        "Finishing and disposal\n1\n$1,700.00\n$1,700.00\n$10,200.00\nStated total",
+        ("stated total",),
+    )
+    assert not _source_contains_labeled_amount(
+        "Line amount\n$1,250.00\nStated total\nNo total shown", ("stated total",)
+    )
+    # Two consecutive amounts are the last line item's unit/line pair, not a stated total.
+    assert not _source_contains_labeled_amount(
+        "Finishing and disposal\n1\n$3,867.00\n$3,867.00\nStated total", ("stated total",)
+    )
